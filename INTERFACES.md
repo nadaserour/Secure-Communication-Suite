@@ -77,6 +77,6 @@ SecureServer(auth, sessions, host, port).start()      SecureClient(host, port, p
 4. every later frame is a session-mode envelope; client sender=`client`, server sender=`server` (signed);
    strict per-direction counters; requests: register, login, whoami, echo, logout.
 
-## Files marked STUB (do NOT commit these - the owners' real files replace them)
+## Files marked STUB 
 `src/cryptography/symmetric.py`, `asymmetric.py`, `hashing.py`,
 `src/key_management/key_generator.py`, `key_exchange.py`, `src/authentication/password_manager.py`
