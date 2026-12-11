@@ -1,4 +1,8 @@
+import os
+import queue
 import socket
+import threading
+import time
 
 import pytest
 
@@ -6,8 +10,18 @@ from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import UserAuth
 from src.communication.message_handler import MessageError, build_message, open_message
 from src.communication.secure_channel import ChannelError, SecureClient, SecureServer
-from src.cryptography import asymmetric
-from src.key_management import key_generator
+from src.communication.secure_receiver import DecryptionWorker, build_pipeline
+from src.communication.secure_sender import (
+    SHUTDOWN,
+    Counter,
+    EncryptionWorker,
+    SecureSender,
+    WorkerError,
+    envelope_codec,
+    raw_codec,
+)
+from src.cryptography import asymmetric, symmetric
+from src.key_management import key_generator, key_storage
 from src.utils.serialization import b64d, b64e, dumps, loads, recv_frame, send_frame
 
 
@@ -247,3 +261,418 @@ def test_oversized_frame_rejected(service):
     with pytest.raises(ConnectionError):
         recv_frame(s)
     s.close()
+
+
+# ======================================================================
+# Member 5 - concurrent communication workers
+#
+# The pipeline moves a message through two threads:
+#
+#     producer -> plaintext_queue -> EncryptionWorker -> ciphertext_queue
+#              -> DecryptionWorker -> decrypted_queue -> application
+#
+# Shutdown uses None as the sentinel; one sentinel ends the whole pipeline.
+# ======================================================================
+
+KEY = bytes(range(32))
+
+
+@pytest.fixture
+def raw_pipeline():
+    """A sender and a receiver wired together over the raw AES-EAX path."""
+    encrypt, decrypt = raw_codec(lambda: KEY)
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+    sender.start()
+    yield sender, receiver
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
+
+
+def test_worker_emits_nonce_ciphertext_tag():
+    """The output shape is exactly (nonce, ciphertext, tag)."""
+    encrypt, _decrypt = raw_codec(lambda: KEY)
+    sender = SecureSender(encrypt=encrypt)
+    sender.start()
+    sender.send(b"payload")
+    item = sender.ciphertext_queue.get(timeout=5)
+    assert isinstance(item, tuple) and len(item) == 3
+    nonce, ciphertext, tag = item
+    assert len(nonce) == 16
+    assert len(tag) == 16
+    assert len(ciphertext) == len(b"payload")
+    sender.stop(timeout=5)
+
+
+def test_nonce_is_fresh_for_every_message():
+    """A repeated nonce under one key would destroy IND-CPA security."""
+    encrypt, _decrypt = raw_codec(lambda: KEY)
+    sender = SecureSender(encrypt=encrypt)
+    sender.start()
+    sender.send(b"same message")
+    sender.send(b"same message")
+    first = sender.ciphertext_queue.get(timeout=5)
+    second = sender.ciphertext_queue.get(timeout=5)
+    assert first[0] != second[0]
+    assert first[1] != second[1]
+    sender.stop(timeout=5)
+
+
+def test_raw_codec_matches_the_symmetric_module():
+    """The worker's raw path must agree with Member 1's symmetric module."""
+    encrypt, decrypt = raw_codec(lambda: KEY)
+    nonce, ciphertext, tag = encrypt(b"payload")
+    assert symmetric.decrypt(KEY, nonce, ciphertext, tag) == b"payload"
+    assert decrypt((nonce, ciphertext, tag)) == b"payload"
+
+
+def test_none_sentinel_terminates_the_worker():
+    plaintext_queue = queue.Queue()
+    ciphertext_queue = queue.Queue()
+    encrypt, _decrypt = raw_codec(lambda: KEY)
+    worker = EncryptionWorker(plaintext_queue, ciphertext_queue, encrypt=encrypt)
+    worker.start()
+    plaintext_queue.put(SHUTDOWN)
+    worker.join(10)
+    assert not worker.is_alive()
+    assert worker.stopped
+    plaintext_queue.join()          # must not hang
+
+
+def test_shutdown_cascade_stops_both_workers(raw_pipeline):
+    """One sentinel on the plaintext queue ends the whole pipeline."""
+    sender, receiver = raw_pipeline
+    sender.stop(timeout=5)                 # propagates the sentinel downstream
+    receiver.worker.join(10)
+    assert sender.worker.stopped
+    assert receiver.worker.stopped
+
+
+def test_graceful_stop_does_not_hang(raw_pipeline):
+    sender, receiver = raw_pipeline
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
+    assert sender.worker.stopped
+    assert receiver.worker.stopped
+
+
+def test_stop_is_idempotent(raw_pipeline):
+    sender, receiver = raw_pipeline
+    sender.stop(timeout=5)
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
+    receiver.stop(timeout=5)
+
+
+def test_task_done_is_balanced(raw_pipeline):
+    """Every queued item must be acknowledged, or queue.join() hangs."""
+    sender, receiver = raw_pipeline
+    for i in range(20):
+        sender.send(f"message-{i}")
+    sender.plaintext_queue.join()      # everything encrypted
+    sender.ciphertext_queue.join()     # everything decrypted
+    assert len(receiver.drain()) == 20
+
+
+def test_round_trip_through_the_pipeline(raw_pipeline):
+    sender, receiver = raw_pipeline
+    sender.send(b"Meet at 10:00")
+    assert receiver.receive(timeout=10) == b"Meet at 10:00"
+
+
+def test_text_is_encoded_before_encryption(raw_pipeline):
+    sender, receiver = raw_pipeline
+    sender.send("hello unicode: مـرحبا")
+    assert receiver.receive(timeout=10).decode("utf-8") == "hello unicode: مـرحبا"
+
+
+def test_ordering_is_preserved_for_one_producer(raw_pipeline):
+    sender, receiver = raw_pipeline
+    expected = [f"msg-{i}".encode() for i in range(50)]
+    for message in expected:
+        sender.send(message)
+    received = [receiver.receive(timeout=10) for _ in expected]
+    assert received == expected
+
+
+def test_tampered_ciphertext_is_rejected_and_the_worker_survives():
+    """One hostile frame must not be able to stop the pipeline."""
+    encrypt, decrypt = raw_codec(lambda: KEY)
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+
+    item = encrypt(b"first")
+    broken = (item[0], bytes([item[1][0] ^ 0x01]) + item[1][1:], item[2])
+    receiver.ciphertext_queue.put(broken)
+    receiver.ciphertext_queue.put(encrypt(b"second"))
+
+    assert receiver.receive(timeout=10) == b"second"     # the good one still arrives
+    errors = receiver.errors()
+    assert errors, "the tampered frame must be reported"
+    assert isinstance(errors[0], WorkerError)
+
+    receiver.stop(timeout=5)
+
+
+def test_tampered_tag_is_rejected():
+    encrypt, decrypt = raw_codec(lambda: KEY)
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+
+    item = encrypt(b"first")
+    broken = (item[0], item[1], bytes([item[2][0] ^ 0x01]) + item[2][1:])
+    receiver.ciphertext_queue.put(broken)
+    receiver.ciphertext_queue.put(encrypt(b"second"))
+
+    assert receiver.receive(timeout=10) == b"second"
+    assert receiver.errors()
+
+    receiver.stop(timeout=5)
+
+
+def test_malformed_item_is_rejected(raw_pipeline):
+    sender, receiver = raw_pipeline
+    sender.ciphertext_queue.put(b"not a tuple at all")
+    sender.send(b"good")
+    assert receiver.receive(timeout=10) == b"good"
+    assert receiver.errors()
+
+
+def test_wrong_key_is_rejected():
+    """A message sealed under a different key must not be accepted."""
+    encrypt, decrypt = raw_codec(lambda: KEY)
+    foreign_encrypt, _foreign_decrypt = raw_codec(lambda: bytes(32))
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+
+    receiver.ciphertext_queue.put(foreign_encrypt(b"foreign"))
+    receiver.ciphertext_queue.put(encrypt(b"good"))
+
+    assert receiver.receive(timeout=10) == b"good"
+    assert receiver.errors()
+
+    receiver.stop(timeout=5)
+
+
+def test_encryptor_exception_does_not_kill_the_worker():
+    """An exception inside the encrypt callable is reported, not fatal."""
+    plaintext_queue = queue.Queue()
+    ciphertext_queue = queue.Queue()
+    errors = queue.Queue()
+
+    def explode(_plaintext):
+        raise RuntimeError("boom")
+
+    worker = EncryptionWorker(plaintext_queue, ciphertext_queue,
+                               encrypt=explode, error_queue=errors)
+    worker.start()
+    plaintext_queue.put(b"one")
+    plaintext_queue.put(b"two")
+    plaintext_queue.put(SHUTDOWN)
+    worker.join(10)
+
+    assert not worker.is_alive()
+    assert errors.qsize() == 2
+    report = errors.get_nowait()
+    assert isinstance(report, WorkerError)
+    assert report.kind == "RuntimeError"
+    assert "boom" in report.message
+
+
+def test_concurrent_producers_lose_nothing():
+    """5 producers x 50 messages: every message arrives exactly once."""
+    encrypt, decrypt = raw_codec(lambda: KEY)
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+    sender.start()
+
+    producers = 5
+    per_producer = 50
+    total = producers * per_producer
+
+    def produce(index):
+        for i in range(per_producer):
+            sender.send(f"p{index}-m{i}")
+
+    threads = [threading.Thread(target=produce, args=(n,)) for n in range(producers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+
+    received = []
+    while len(received) < total:
+        received.append(receiver.receive(timeout=15))
+    assert len(received) == total
+    assert len(set(received)) == total          # no duplicates
+    assert not receiver.errors()
+
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
+
+
+def test_stop_during_backpressure_still_returns():
+    """A full downstream queue must not hold the shutdown hostage."""
+    encrypt, _decrypt = raw_codec(lambda: KEY)
+    sender = SecureSender(encrypt=encrypt, queue_size=2)
+    sender.start()
+    for i in range(30):
+        try:
+            sender.send(f"m{i}", timeout=0.05)
+        except queue.Full:
+            pass
+    sender.stop(timeout=5)          # must return, not hang
+    assert sender.worker.stopped
+
+
+def test_send_rejects_an_unsupported_type(raw_pipeline):
+    sender, _receiver = raw_pipeline
+    with pytest.raises(TypeError):
+        sender.send(12345)
+
+
+def test_receive_timeout_raises_empty(raw_pipeline):
+    _sender, receiver = raw_pipeline
+    with pytest.raises(queue.Empty):
+        receiver.receive(timeout=0.2)
+
+
+# ---------------- envelope mode (Member 4's hybrid format) ----------------
+def test_envelope_codec_round_trip():
+    """The pipeline can carry the real hybrid wire format."""
+    session_key = key_generator.generate_aes_key()
+    encrypt, decrypt = envelope_codec("alice", lambda: session_key,
+                                      expected_sender="alice")
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+    sender.start()
+
+    sender.send(b"hybrid payload")
+    assert receiver.receive(timeout=10) == b"hybrid payload"
+    assert not receiver.errors()
+
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
+
+
+def test_envelope_mode_signs_and_verifies():
+    private_pem, public_pem = asymmetric.generate_rsa_keypair(2048)
+    session_key = key_generator.generate_aes_key()
+    encrypt, decrypt = envelope_codec("alice", lambda: session_key,
+                                      sender_private_pem=private_pem,
+                                      expected_sender="alice",
+                                      sender_public_pem=public_pem)
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+    sender.start()
+
+    sender.send(b"signed payload")
+    assert receiver.receive(timeout=10) == b"signed payload"
+
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
+
+
+def test_envelope_mode_rejects_a_forged_sender():
+    """A message signed by somebody else must not be accepted."""
+    alice_private, alice_public = asymmetric.generate_rsa_keypair(2048)
+    eve_private, _eve_public = asymmetric.generate_rsa_keypair(2048)
+    session_key = key_generator.generate_aes_key()
+
+    forged = build_message(b"forged", sender="alice", counter=0,
+                           session_key=session_key, sender_private_pem=eve_private)
+    encrypt, decrypt = envelope_codec("alice", lambda: session_key,
+                                      expected_sender="alice",
+                                      sender_public_pem=alice_public)
+
+    ciphertext_queue = queue.Queue()
+    decrypted_queue = queue.Queue()
+    errors = queue.Queue()
+    worker = DecryptionWorker(ciphertext_queue, decrypted_queue,
+                               decrypt=decrypt, error_queue=errors)
+    worker.start()
+    ciphertext_queue.put(forged)
+    ciphertext_queue.put(SHUTDOWN)
+    worker.join(10)
+
+    assert decrypted_queue.empty()
+    assert errors.qsize() == 1
+
+
+def test_strict_counter_rejects_a_replay():
+    """The per-direction counter blocks a replayed frame."""
+    session_key = key_generator.generate_aes_key()
+    encrypt, decrypt = envelope_codec("alice", lambda: session_key,
+                                      expected_sender="alice",
+                                      enforce_counter=True)
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    sender.start()                       # the receiver starts later, so the
+    sender.send(b"first")                # frame can be captured before it is
+    frame = sender.ciphertext_queue.get(timeout=5)      # consumed
+    sender.ciphertext_queue.task_done()  # keep the unfinished count balanced
+    sender.ciphertext_queue.put(frame)   # put it back for the receiver
+    receiver.start()
+
+    assert receiver.receive(timeout=10) == b"first"
+
+    sender.ciphertext_queue.put(frame)   # exact replay of the same frame
+    deadline = time.monotonic() + 5
+    errors = receiver.errors()
+    while not errors and time.monotonic() < deadline:
+        time.sleep(0.05)
+        errors = receiver.errors()
+    assert errors, "a replayed frame must be rejected"
+
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
+
+
+# ---------------- counters ----------------
+def test_counter_is_thread_safe():
+    counter = Counter()
+    seen = []
+
+    def bump():
+        for _ in range(100):
+            seen.append(counter.next())
+
+    threads = [threading.Thread(target=bump) for _ in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert sorted(seen) == list(range(1000))
+
+
+def test_counter_does_not_advance_when_the_call_fails():
+    counter = Counter()
+
+    def fail(expected):
+        raise ValueError("nope")
+
+    with pytest.raises(ValueError):
+        counter.take(fail)
+    assert counter.value == 0
+
+
+# ---------------- integration with the key store ----------------
+def test_key_rotation_takes_effect_without_restarting_the_worker(tmp_path):
+    """The key provider is called per message, so a rotation applies at once."""
+    store = key_storage.KeyStorage(str(tmp_path / "keys"), passphrase="passphrase")
+    store.save_key("alice.session", os.urandom(32), "AES")
+    encrypt, decrypt = raw_codec(lambda: store.load_key("alice.session"))
+
+    sender, receiver = build_pipeline(encrypt, decrypt)
+    receiver.start()
+    sender.start()
+
+    sender.send(b"before rotation")
+    assert receiver.receive(timeout=10) == b"before rotation"
+
+    store.rotate_key("alice.session", os.urandom(32))
+
+    sender.send(b"after rotation")
+    assert receiver.receive(timeout=10) == b"after rotation"
+
+    sender.stop(timeout=5)
+    receiver.stop(timeout=5)
