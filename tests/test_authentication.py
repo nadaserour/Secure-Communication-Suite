@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from src.authentication import password_manager
 from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import AccountLocked, AuthError, RegistrationError, UserAuth
 from src.utils.validators import (ValidationError, validate_password, validate_text,
@@ -174,3 +175,52 @@ def test_invalidate_user_and_purge(sessions, clock):
     clock.advance(1000)
     assert sessions.purge_expired() == 1
     assert sessions.active_count() == 0
+
+
+# ---------------- password_manager (Member 3) ----------------
+def test_password_hash_verifies():
+    stored = password_manager.hash_password("Passw0rd123")
+    assert password_manager.verify_password("Passw0rd123", stored) is True
+
+
+def test_password_hash_rejects_the_wrong_password():
+    stored = password_manager.hash_password("Passw0rd123")
+    assert password_manager.verify_password("Passw0rd124", stored) is False
+
+
+def test_password_hash_is_salted():
+    """Two users with the same password must not share a stored value."""
+    first = password_manager.hash_password("Passw0rd123")
+    second = password_manager.hash_password("Passw0rd123")
+    assert first != second
+    assert password_manager.verify_password("Passw0rd123", first) is True
+    assert password_manager.verify_password("Passw0rd123", second) is True
+
+
+def test_password_hash_is_self_describing():
+    stored = password_manager.hash_password("Passw0rd123")
+    algorithm, iterations, salt, digest = stored.split("$")
+    assert algorithm == "pbkdf2_sha256"
+    assert int(iterations) >= 1000
+    assert salt and digest
+
+
+def test_password_never_appears_in_the_stored_hash():
+    stored = password_manager.hash_password("Passw0rd123")
+    assert "Passw0rd123" not in stored
+
+
+@pytest.mark.parametrize("bad", [None, "", 123, "not-a-hash", "a$b$c", "x$1$y$z", 42])
+def test_verify_password_never_raises_on_a_malformed_record(bad):
+    assert password_manager.verify_password("Passw0rd123", bad) is False
+
+
+def test_verify_password_never_raises_on_a_non_string_password():
+    stored = password_manager.hash_password("Passw0rd123")
+    assert password_manager.verify_password(None, stored) is False
+    assert password_manager.verify_password(12345, stored) is False
+
+
+def test_hash_password_rejects_a_non_string():
+    with pytest.raises(TypeError):
+        password_manager.hash_password(None)

@@ -1,7 +1,10 @@
-"""Tests for the encrypted key store (Member 5).
+"""Tests for the encrypted key store and the key-management modules (Member 5).
 
 Covers the Phase 3 gate: keys persist across restarts, cannot be read without the
 passphrase, and rotation / revocation / expiry are correctly enforced.
+
+Also covers key generation (Member 1) and RSA key exchange (Member 2), which have
+no test file of their own in the project layout.
 """
 import json
 import os
@@ -9,7 +12,8 @@ import threading
 
 import pytest
 
-from src.key_management import key_storage
+from src.cryptography import asymmetric
+from src.key_management import key_exchange, key_generator, key_storage
 from src.key_management.key_storage import (
     DuplicateKeyError,
     InvalidPassphraseError,
@@ -488,3 +492,77 @@ def test_store_crypto_matches_symmetric():
     blob = key_storage.AES.new(key, key_storage.AES.MODE_EAX, nonce=nonce)
     blob.update(aad)
     assert blob.decrypt_and_verify(ciphertext, tag) == plaintext
+
+
+# ---------------------------------------------------------------- key generation
+@pytest.mark.parametrize("size", [16, 24, 32])
+def test_generate_aes_key_size(size):
+    key = key_generator.generate_aes_key(size)
+    assert len(key) == size
+    assert isinstance(key, bytes)
+
+
+def test_generate_aes_key_defaults_to_aes256():
+    assert len(key_generator.generate_aes_key()) == 32
+
+
+def test_generate_aes_key_is_random():
+    keys = {key_generator.generate_aes_key() for _ in range(50)}
+    assert len(keys) == 50
+
+
+@pytest.mark.parametrize("bad_size", [0, 8, 15, 17, 33, 64])
+def test_generate_aes_key_rejects_a_bad_size(bad_size):
+    with pytest.raises(ValueError):
+        key_generator.generate_aes_key(bad_size)
+
+
+def test_generate_aes_key_rejects_a_non_integer():
+    with pytest.raises(TypeError):
+        key_generator.generate_aes_key("32")
+
+
+# ---------------------------------------------------------------- key exchange
+@pytest.fixture(scope="module")
+def rsa_pair():
+    return asymmetric.generate_rsa_keypair(2048)
+
+
+def test_wrap_unwrap_roundtrip(rsa_pair):
+    private_pem, public_pem = rsa_pair
+    aes_key = key_generator.generate_aes_key()
+    blob = key_exchange.wrap_key(aes_key, public_pem)
+    assert blob != aes_key
+    assert key_exchange.unwrap_key(blob, private_pem) == aes_key
+
+
+def test_wrap_uses_a_fresh_randomised_blob(rsa_pair):
+    _private_pem, public_pem = rsa_pair
+    aes_key = key_generator.generate_aes_key()
+    assert key_exchange.wrap_key(aes_key, public_pem) != key_exchange.wrap_key(aes_key, public_pem)
+
+
+def test_unwrap_with_the_wrong_private_key_fails(rsa_pair):
+    _private_pem, public_pem = rsa_pair
+    other_private, _other_public = asymmetric.generate_rsa_keypair(2048)
+    blob = key_exchange.wrap_key(key_generator.generate_aes_key(), public_pem)
+    with pytest.raises(ValueError):
+        key_exchange.unwrap_key(blob, other_private)
+
+
+def test_unwrap_tampered_blob_fails(rsa_pair):
+    private_pem, public_pem = rsa_pair
+    blob = bytearray(key_exchange.wrap_key(key_generator.generate_aes_key(), public_pem))
+    blob[10] ^= 0x01
+    with pytest.raises(ValueError):
+        key_exchange.unwrap_key(bytes(blob), private_pem)
+
+
+def test_unwrap_garbage_fails(rsa_pair):
+    with pytest.raises(ValueError):
+        key_exchange.unwrap_key(b"garbage", rsa_pair[0])
+
+
+def test_wrap_rejects_an_empty_key(rsa_pair):
+    with pytest.raises(ValueError):
+        key_exchange.wrap_key(b"", rsa_pair[1])
