@@ -1,0 +1,8 @@
+stateDiagram-v2
+    [*] --> ACTIVE : save_key()
+    ACTIVE --> ROTATED : rotate_key(new_key)
+    ACTIVE --> REVOKED : revoke_key(reason)
+    ROTATED --> REVOKED : revoke_key(reason)
+    ROTATED --> [*] : delete_key()
+    ACTIVE --> [*] : delete_key()
+    REVOKED --> [*] : delete_key()

@@ -4,3 +4,13 @@ __pycache__/
 
 .vscode/*
 data/
+# LaTeX build artifacts (report/)
+*.aux
+*.log
+*.toc
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bbl
+*.blg

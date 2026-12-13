@@ -88,7 +88,8 @@ tests/                          test_symmetric, test_asymmetric, test_hashing,
                                 test_key_management, test_authentication,
                                 test_communication
 INTERFACES.md                   function signatures every member codes against
-docs/                           design documents, report and slides
+report/                         Member 5 report section (LaTeX -> PDF + Word)
+docs/                           design documents, report drafts and slides
 ```
 
 ## Known limits

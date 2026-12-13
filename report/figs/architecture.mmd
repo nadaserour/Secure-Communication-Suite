@@ -1,0 +1,26 @@
+flowchart LR
+    subgraph producers ["Producers (application threads)"]
+        P1["Producer A"]
+        P2["Producer B"]
+    end
+
+    PQ["plaintext_queue<br/>Queue[bytes | None]"]
+    EW["EncryptionWorker<br/>threading.Thread"]
+    CQ["ciphertext_queue<br/>Queue[EncryptedItem | None]"]
+    DW["DecryptionWorker<br/>threading.Thread"]
+    DQ["decrypted_queue<br/>Queue[bytes]"]
+    C["Consumer<br/>(application thread)"]
+    EQ["error_queue<br/>Queue[WorkerError]"]
+
+    P1 --> PQ
+    P2 --> PQ
+    PQ --> EW
+    EW --> CQ
+    CQ --> DW
+    DW --> DQ
+    DQ --> C
+    EW -.-> EQ
+    DW -.-> EQ
+
+    SS["SecureSender<br/>facade"] -.owns.-> EW
+    SR["SecureReceiver<br/>facade"] -.owns.-> DW
