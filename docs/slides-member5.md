@@ -20,9 +20,9 @@
 **Concurrent Communication & Secure Key Storage**
 Member 5 — Secure Communication Suite (CSE461)
 
-- `src/communication/secure_sender.py`, `secure_receiver.py`
+- `src/communication/secure_sender.py`, `secure_receiver.py`, `pipeline_client.py`
 - `src/key_management/key_storage.py`
-- 228 tests, all passing
+- 232 tests, all passing
 
 > **Speaker notes.** Good morning. I am responsible for the two layers that sit *around*
 > the cryptography: the threaded pipeline that carries messages between threads, and the
@@ -84,9 +84,10 @@ flowchart LR
     DW -.-> EQ
 ```
 
-- One thread per stage; the application never blocks on cryptography
+- One thread per stage; the cryptography runs on worker threads, not the caller's
 - `None` sentinel: one signal ends the whole pipeline
 - Failures become `WorkerError` records — exceptions cannot cross a thread boundary
+- `ThreadedSecureClient` bridges the queues to Member 4's live TCP channel (`python main.py threaded`) — the server cannot tell the difference
 
 > **Speaker notes.** The application thread only ever does a `put` and a `get`; all the
 > cryptography happens on the worker threads. Two details matter here. First, the error
@@ -353,6 +354,6 @@ Slide 8. Say so and move on — do not debug live.
 | 11 | **Does the key store protect against an attacker who has the passphrase?** | No, and it does not claim to. The threat model is an attacker who obtains the disk. See §3 of the report. |
 | 12 | **How does this integrate with the TCP service?** | Through the envelope codec, which wraps Member 4's hybrid format, so the pipeline carries the production wire format. The remaining item is loading the server's RSA key from the store so the pinned fingerprint survives a restart. |
 | 13 | **Isn't the throughput ceiling a design flaw?** | No, and the free-threaded measurement is what proves it. If the ceiling were caused by the design, removing the GIL would not have moved it. It moved by 2.8× with the same code and the same ordering guarantee, so the ceiling was the runtime's. The design's own cost is small. |
-| 14 | **Should we ship on the free-threaded build then?** | It works — 228 tests pass under `-W error` and both demos run on it — but I would not make it the project default. It is a separate install rather than a normal `python3.14`, and a teammate's setup failing on presentation day costs more than 2.8× of a number nobody grades. Keep the default GIL-enabled and report the free-threaded figure as a measured finding. |
+| 14 | **Should we ship on the free-threaded build then?** | It works — 232 tests pass under `-W error` and both demos run on it — but I would not make it the project default. It is a separate install rather than a normal `python3.14`, and a teammate's setup failing on presentation day costs more than 2.8× of a number nobody grades. Keep the default GIL-enabled and report the free-threaded figure as a measured finding. |
 | 15 | **Why is pycryptodome pinned to exactly 4.7.0?** | Because every measured figure in the report was taken on that version. It binds to OpenSSL through ctypes rather than C extensions, which is why the absolute throughput is what it is — 79–81 % of an EAX message is the bridge, not the AES block. Pinning stops a teammate installing a build whose bridge behaves differently. |
 | 16 | **You said the ceiling was the design earlier in the talk, then the GIL. Which is it?** | Both, and the measurements separate them. The *shape* — flat with producer count, one decryption stage as the bottleneck — is the design, and it is deliberate. The *absolute* ceiling was mostly the GIL. The three-interpreter table is how I tell them apart rather than guessing. |

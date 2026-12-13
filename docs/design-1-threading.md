@@ -465,5 +465,16 @@ Live key rotation (key_storage -> key_provider)
 
 Test results at the time of writing: **27 new tests** in the Member 5 section of
 `tests/test_communication.py`. After all four members' branches were merged into
-`main`, the whole suite is **228 passed**, with no skips.
+`main`, the whole suite is **232 passed**, with no skips.
+
+### 16.2 Socket integration (added later)
+
+`src/communication/pipeline_client.py` was added afterwards to bridge the queues
+to Member 4's TCP channel: `ThreadedSecureClient` subclasses `SecureClient`
+(reusing its handshake and pinning unchanged) and adds a writer thread
+(ciphertext queue → socket) and a reader thread (socket → ciphertext queue)
+around the two workers, using the envelope codec with strict counters.
+`python main.py threaded` runs the interactive client through it, and section 4
+of `python main.py demo` drives 100 concurrent echoes through it over a live
+socket with every message accounted for. `secure_channel.py` was not modified.
 

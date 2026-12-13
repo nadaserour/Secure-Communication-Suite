@@ -121,9 +121,9 @@
 
 ## 5. Member 5 Definition of Done
 
-- [ ] `src/communication/secure_sender.py` implemented, thread-safe, and uses per-message nonces.
-- [ ] `src/communication/secure_receiver.py` implemented, thread-safe, and safely handles tampered/invalid messages.
-- [ ] `src/key_management/key_storage.py` implemented with encrypted persistence, retrieval, rotation, and revocation.
-- [ ] All unit and concurrency tests in `tests/test_communication.py` and `tests/test_key_management.py` pass.
-- [ ] Fully integrated with `main.py` and Members 1–4's modules.
-- [ ] Documentation sections (design decisions, architecture, test results) added to the final report and PPT.
+- [x] `src/communication/secure_sender.py` implemented, thread-safe, and uses per-message nonces.
+- [x] `src/communication/secure_receiver.py` implemented, thread-safe, and safely handles tampered/invalid messages.
+- [x] `src/key_management/key_storage.py` implemented with encrypted persistence, retrieval, rotation, and revocation.
+- [x] All unit and concurrency tests in `tests/test_communication.py` and `tests/test_key_management.py` pass.
+- [x] Fully integrated with `main.py` and Members 1–4's modules.
+- [ ] Documentation sections (design decisions, architecture, test results) added to the final report and PPT *(markdown drafts complete in `docs/report-member5.md` and `docs/slides-member5.md`; the .docx/.pptx assembly is still pending)*.

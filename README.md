@@ -14,7 +14,7 @@ A Python suite that secures communication with AES, RSA, SHA-256, password-based
 | SHA-256, password hashing | Member 3 | Done |
 | Key storage, threaded workers | Member 5 | Done, 93 tests |
 
-**228 tests pass, with no skips.**
+**232 tests pass, with no skips.**
 
 Every module is implemented by its owner against the signatures in
 `INTERFACES.md`, and all four branches are merged into `main`.
@@ -39,6 +39,7 @@ python -m pytest -q          # run the tests
 python main.py demo          # self-contained walkthrough
 python main.py server        # terminal 1: run the service
 python main.py client        # terminal 2: register, log in, send encrypted text
+python main.py threaded      # terminal 2: same client, crypto on worker threads
 python demo_member5.py       # concurrent messaging + key storage demo
 ```
 Run commands from the project root.
@@ -56,14 +57,14 @@ pip install -r requirements.txt
 python demo_member5.py                # ~7 300 msg/s instead of ~2 600
 ```
 
-Verified on 3.14.6+freethreaded: all 228 tests pass under `-W error`, and both
+Verified on 3.14.6+freethreaded: all 232 tests pass under `-W error`, and both
 demos work. See `docs/report-member5.md` §4.2 for the measurements.
 
 ## How it works
 
 - **Messages:** AES-256-EAX encrypts `SHA-256(plaintext) || plaintext`. The key is wrapped with RSA-OAEP, or a session key is used instead. Header fields are authenticated, and an optional RSA-PSS signature covers the whole message.
 - **Secure channel:** the client pins the server's RSA key and sends an AES session key wrapped with it. All later traffic, including passwords, is encrypted. Counters and timestamps block replays, and tampered frames are dropped silently.
-- **Concurrent pipeline:** plaintext moves through `plaintext_queue` → `EncryptionWorker` → `ciphertext_queue` → `DecryptionWorker` → `decrypted_queue`. The application never blocks on the cryptography, and a tampered frame is reported on an error queue instead of stopping the worker.
+- **Concurrent pipeline:** plaintext moves through `plaintext_queue` → `EncryptionWorker` → `ciphertext_queue` → `DecryptionWorker` → `decrypted_queue`, so the cryptography runs on worker threads rather than the caller's thread, and a tampered frame is reported on an error queue instead of stopping the worker. `ThreadedSecureClient` (`python main.py threaded`, and section 4 of the demo) bridges those queues to Member 4's TCP channel with writer/reader threads, reusing its handshake and key pinning unchanged — so many threads can feed one encrypted connection, with every message delivered exactly once.
 - **Key storage:** key material is sealed in AES-256-EAX containers under a key derived with PBKDF2-HMAC-SHA256 (600 000 iterations). Only the metadata index is stored in the clear, so keys can be listed and revoked without the secret. Keys rotate, revoke and expire, and a revoked key can never be returned to active.
 - **Authentication:** salted password hashes only, a lockout after repeated failures, and identical errors for unknown users and wrong passwords.
 - **Sessions:** random 256-bit tokens stored only as hashes, with an idle timeout, a maximum lifetime, and logout.
@@ -71,12 +72,13 @@ demos work. See `docs/report-member5.md` §4.2 for the measurements.
 ## Layout
 
 ```
-main.py                         demo / server / client
+main.py                         demo / server / client / threaded
 demo_member5.py                 concurrent messaging + key storage demo
 .python-version                 pinned interpreter (3.14)
 config/settings.py              shared constants
 src/communication/              message_handler.py, secure_channel.py,
-                                secure_sender.py, secure_receiver.py
+                                secure_sender.py, secure_receiver.py,
+                                pipeline_client.py
 src/authentication/             user_auth.py, session_manager.py (+ password_manager)
 src/utils/                      serialization.py, validators.py
 src/cryptography/               symmetric, asymmetric, hashing

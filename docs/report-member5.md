@@ -3,7 +3,7 @@
 **Report section for:** *Secure Communication Suite: A Cryptography Application in Python*
 **Module:** Concurrent Communication and Key Storage
 **Files:** `src/communication/secure_sender.py`, `src/communication/secure_receiver.py`,
-`src/key_management/key_storage.py`
+`src/communication/pipeline_client.py`, `src/key_management/key_storage.py`
 **Tests:** `tests/test_communication.py` (Member 5 section), `tests/test_key_management.py`
 
 > This section is written to drop into the team report. It follows the report rubric:
@@ -167,6 +167,32 @@ The division of labour is deliberate:
 | `SecureSender` / `SecureReceiver` | Facades that own the worker threads and the queues |
 | `WorkerError` | The only channel for failures — exceptions cannot cross a thread boundary |
 | `Counter` | A thread-safe monotonic counter for the per-direction replay counters |
+| `ThreadedSecureClient` | Bridges the two ciphertext queues to Member 4's TCP socket (below) |
+
+#### Bridging the pipeline to the network
+
+A queue-to-queue pipeline proves the threading design, but the deliverable has to
+carry real traffic. `ThreadedSecureClient` (`src/communication/pipeline_client.py`)
+closes that gap without modifying Member 4's `secure_channel.py`: it subclasses
+`SecureClient`, inherits the handshake and key pinning unchanged, and replaces
+only `request()`. Two additional bridge threads connect the pipeline to the socket:
+
+- a **writer thread** drains the sender's `ciphertext_queue` and calls `send_frame`
+  for each envelope (the sender's shutdown sentinel stops it cleanly);
+- a **reader thread** calls `recv_frame` and feeds the receiver's
+  `ciphertext_queue`, tolerating idle socket timeouts rather than treating them as
+  failures.
+
+With `envelope_codec` the pipeline then speaks Member 4's wire format end to end —
+strict per-direction counters, signed replies, the session key fetched per message —
+and the server cannot tell whether the client is threaded. Several application
+threads can feed one connection concurrently; every message is delivered exactly
+once. The one constraint is structural: replies are paired in stream order, and the
+envelope carries no correlation id, so concurrent `request()` callers share an
+ordered reply stream rather than each receiving its own response object. That is
+stated in the module, exercised by `test_threaded_client_concurrent_producers_lose_nothing`
+(asserting multiset equality over 200 concurrent echoes), and visible in
+`python main.py threaded` and section 4 of `python main.py demo`.
 
 ### 3.2 The pluggable codec, and *derive once, encrypt many*
 
@@ -303,7 +329,7 @@ than around the functions:
 | O4 — lifecycle enforcement | Rotation, revocation, expiry, deletion and their refusal paths, each with the negative case as well as the positive one |
 | O5 — explainability | The implementation is checked against the design documents, which record the reason for every mechanism and every deviation |
 
-The suite totals **228 tests, all passing, with no skips**.
+The suite totals **232 tests, all passing, with no skips**.
 
 ---
 
@@ -408,7 +434,7 @@ The result is unambiguous:
   encryption and decryption genuinely overlap. Throughput is **2.8×** the
   GIL-enabled 3.14 figure and **2.2×** the 3.12 figure, with the total ordering
   guarantee completely unchanged.
-- The 228-test suite passes on the free-threaded build under `-W error`, and
+- The 232-test suite passes on the free-threaded build under `-W error`, and
   both demonstration programs run on it.
 
 This changes what the ceiling means. It is a property of the design **and** of
@@ -556,11 +582,13 @@ Four limitations should be stated rather than discovered by an examiner.
    independent interpreter configurations produced absolute numbers differing by
    a factor of 2.8, while the worker-count ratio the argument depends on stayed
    between 1.03× and 1.08× on every one of them.
-2. **The load is synthetic.** The producers are threads in one process, not
-   separate sockets. This exercises the queue and worker logic thoroughly, but it
-   does not measure network behaviour. The integration with Member 4's TCP
-   channel is covered by the existing communication tests, not by these
-   measurements.
+2. **The load is mostly synthetic.** The throughput measurements use threads in one
+   process feeding queues, so they characterise the pipeline rather than a network.
+   Real socket behaviour is now exercised separately: `ThreadedSecureClient` carries
+   the pipeline over Member 4's TCP channel (localhost), and its tests verify
+   200 concurrent echoes with none lost — but that is a correctness check on
+   loopback, not a network benchmark, and its round-trip rate is dominated by the
+   server's per-reply RSA signing rather than by the pipeline.
 3. **The key store is tested against a local filesystem.** Atomic replacement via
    `os.replace` is POSIX behaviour; the store has not been tested on Windows, and
    the `0600` mode bits have no meaning there.
@@ -568,7 +596,7 @@ Four limitations should be stated rather than discovered by an examiner.
    7 325 msg/s figure was obtained on a `+freethreaded` build, which is not what
    a normal install provides. It is reported as a measured finding, not as a
    configuration this project requires, and the shipped default remains the
-   GIL-enabled build. The 228-test suite passes on both, so neither number is
+   GIL-enabled build. The 232-test suite passes on both, so neither number is
    contingent on a build the code does not work on.
 
 ---
@@ -631,7 +659,7 @@ agreed before implementation.
 |---|---|
 | Authenticate the metadata index as a whole with an HMAC | The index is currently protected by binding its immutable fields to each blob; an index-level MAC would additionally detect a `status` edit (§2.4) |
 | Offer a per-blob derivation as a store option | Would allow a single blob to be revoked and re-wrapped without re-deriving the master key |
-| Benchmark on a second platform and with real socket I/O | The single-machine, in-process limits of §4.7 |
+| Benchmark on a second platform, and over a real network | Threaded socket I/O is now covered for correctness (§3.1, `ThreadedSecureClient`), but only on loopback and only on this machine (§4.7) |
 | Make the free-threaded build a supported configuration | §4.2.1 shows a 2.8× throughput gain with no code change; the suite already passes on it under `-W error` |
 | Re-examine the single decryption worker on a free-threaded runtime | The single decryption stage is now 2.8× more expensive relative to the encryption stages, so the balance of the pipeline has shifted even though the ordering argument still holds (§4.2.2) |
 | Integrate the store with `SecureServer` | Member 4's server currently regenerates its RSA key on each start, which invalidates a client's pinned fingerprint; loading it from the store fixes this (see `docs/design-2-key-storage.md` §14.3) |
