@@ -518,7 +518,9 @@ def test_generate_aes_key_rejects_a_bad_size(bad_size):
 
 
 def test_generate_aes_key_rejects_a_non_integer():
-    with pytest.raises(TypeError):
+    # INTERFACES.md does not pin the exception type here, so accept either.
+    # Member 1 raises KeyGenerationError, which derives from ValueError.
+    with pytest.raises((TypeError, ValueError)):
         key_generator.generate_aes_key("32")
 
 
