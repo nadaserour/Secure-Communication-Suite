@@ -25,8 +25,13 @@ NONCE_SIZE = 16  # bytes
 TAG_SIZE = 16  # bytes
 
 # Errors
-class SymmetricError(Exception):
-    """Base class for symmetric-encryption errors."""
+class SymmetricError(ValueError):
+    """Base class for symmetric-encryption errors.
+
+    Derives from ValueError so that callers which catch ValueError - as the
+    interface contract in INTERFACES.md specifies for decrypt() - also catch
+    these. See the commit message for the full reasoning.
+    """
 
 
 class InvalidKeyError(SymmetricError):
