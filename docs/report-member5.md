@@ -194,6 +194,17 @@ stated in the module, exercised by `test_threaded_client_concurrent_producers_lo
 (asserting multiset equality over 200 concurrent echoes), and visible in
 `python main.py threaded` and section 4 of `python main.py demo`.
 
+The store also holds the **server's own RSA identity**. `main.py server` loads it
+via `key_storage.load_or_create_rsa_keypair("server.rsa", ...)`: the private key is
+generated once, stored encrypted, and reloaded on every start, with the public key
+derived from it. The server's SHA-256 fingerprint is therefore stable across
+restarts and a client that pinned it reconnects without complaint — where previously
+the server minted a fresh keypair per process and every restart looked like a
+possible man-in-the-middle. A wrong store passphrase makes the server refuse to
+start rather than silently adopt a new identity. `SecureServer` needed no change:
+it already accepted an injected keypair, and `--ephemeral` restores the old
+behaviour for throwaway runs.
+
 ### 3.2 The pluggable codec, and *derive once, encrypt many*
 
 The workers are generic over an encrypt/decrypt **callable**. Two codecs ship:
@@ -329,7 +340,7 @@ than around the functions:
 | O4 — lifecycle enforcement | Rotation, revocation, expiry, deletion and their refusal paths, each with the negative case as well as the positive one |
 | O5 — explainability | The implementation is checked against the design documents, which record the reason for every mechanism and every deviation |
 
-The suite totals **232 tests, all passing, with no skips**.
+The suite totals **236 tests, all passing, with no skips**.
 
 ---
 
@@ -434,7 +445,7 @@ The result is unambiguous:
   encryption and decryption genuinely overlap. Throughput is **2.8×** the
   GIL-enabled 3.14 figure and **2.2×** the 3.12 figure, with the total ordering
   guarantee completely unchanged.
-- The 232-test suite passes on the free-threaded build under `-W error`, and
+- The 236-test suite passes on the free-threaded build under `-W error`, and
   both demonstration programs run on it.
 
 This changes what the ceiling means. It is a property of the design **and** of
@@ -596,7 +607,7 @@ Four limitations should be stated rather than discovered by an examiner.
    7 325 msg/s figure was obtained on a `+freethreaded` build, which is not what
    a normal install provides. It is reported as a measured finding, not as a
    configuration this project requires, and the shipped default remains the
-   GIL-enabled build. The 232-test suite passes on both, so neither number is
+   GIL-enabled build. The 236-test suite passes on both, so neither number is
    contingent on a build the code does not work on.
 
 ---
@@ -662,7 +673,6 @@ agreed before implementation.
 | Benchmark on a second platform, and over a real network | Threaded socket I/O is now covered for correctness (§3.1, `ThreadedSecureClient`), but only on loopback and only on this machine (§4.7) |
 | Make the free-threaded build a supported configuration | §4.2.1 shows a 2.8× throughput gain with no code change; the suite already passes on it under `-W error` |
 | Re-examine the single decryption worker on a free-threaded runtime | The single decryption stage is now 2.8× more expensive relative to the encryption stages, so the balance of the pipeline has shifted even though the ordering argument still holds (§4.2.2) |
-| Integrate the store with `SecureServer` | Member 4's server currently regenerates its RSA key on each start, which invalidates a client's pinned fingerprint; loading it from the store fixes this (see `docs/design-2-key-storage.md` §14.3) |
 
 ---
 

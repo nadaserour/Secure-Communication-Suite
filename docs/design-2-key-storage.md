@@ -586,6 +586,21 @@ client's pinned fingerprint still matches and the "key changed" warning disappea
 This needs one change in Member 4's `secure_channel.py` (accept an optional pre-loaded keypair),
 which is a small, well-scoped cross-team request. It also gives the demo a visible before/after.
 
+**Implemented.** `SecureServer` already accepted `private_pem`/`public_pem`, so no change to
+Member 4's module was needed: `main.py server` now calls
+`key_storage.load_or_create_rsa_keypair("server.rsa", passphrase, store_dir=settings.KEY_STORE_DIR)`,
+which generates and encrypts the private key on first run and loads it thereafter. Two deliberate
+refinements to the sketch above:
+
+- **Only the private key is stored**; the public key is derived from it on load. That keeps a
+  single source of truth and makes a partial state (one half saved, the other not) impossible.
+- A wrong passphrase **refuses to start** (`InvalidPassphraseError`) rather than minting a new
+  identity, and `--ephemeral` restores the old generate-per-start behaviour for throwaway runs.
+
+Verified by `test_server_key_survives_restart_and_the_pin_still_matches` plus a negative control
+(`test_a_fresh_server_key_is_still_rejected_by_the_pin`), and manually against the real
+`main.py server`.
+
 ### 14.4 With Member 3
 
 Optional passphrase verifier via `password_manager.hash_password` / `verify_password` (§8). The
@@ -602,6 +617,10 @@ DEFAULT_STORE_DIR = getattr(settings, "KEY_STORE_DIR", "data/keys")
 
 **Request to Member 4:** add `KEY_STORE_DIR = "data/keys"` and `AUDIT_LOG_FILE = "data/keys/audit.log"`
 to `config/settings.py` so the constant lives with the rest of the configuration.
+
+**Implemented:** `KEY_STORE_DIR = "data/keys"` now lives in `config/settings.py`. The defensive
+`getattr` fallback in `key_storage.py` is unchanged (and resolves to the same value), so nothing
+depends on the order in which the two files are edited.
 
 ---
 

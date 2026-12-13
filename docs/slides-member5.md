@@ -22,7 +22,7 @@ Member 5 — Secure Communication Suite (CSE461)
 
 - `src/communication/secure_sender.py`, `secure_receiver.py`, `pipeline_client.py`
 - `src/key_management/key_storage.py`
-- 232 tests, all passing
+- 236 tests, all passing
 
 > **Speaker notes.** Good morning. I am responsible for the two layers that sit *around*
 > the cryptography: the threaded pipeline that carries messages between threads, and the
@@ -299,12 +299,12 @@ stateDiagram-v2
 - The clearest design payoff: rotation takes effect **on the next message**, because the
   worker fetches the key through a callable evaluated per message
 - The most useful correction: **the throughput ceiling was the GIL, not the design** — same code, 2.8× once it is gone
+- The server now keeps **one RSA identity across restarts**, loaded from the encrypted store — its pinned fingerprint no longer breaks on every restart
 
 **Next**
 - Index-level HMAC, so a `status` edit is detected too
-- Load the server's RSA key from the store — fixes the "server key changed on restart" defect
 - Make the free-threaded build a supported configuration — 2.8× with no code change, and the suite already passes on it
-- Benchmark on a second platform and with real socket I/O
+- Benchmark on a second platform and over a real network
 
 > **Speaker notes.** I want to end on the limits rather than hide them, because I think
 > they are the honest part of the work and they are also where I would like to be asked
@@ -352,8 +352,8 @@ Slide 8. Say so and move on — do not debug live.
 | 9 | **Why `RLock` and not `Lock`?** | `rotate_key` calls `save_key` internally while already holding the lock. A plain `Lock` would deadlock on that re-entry. |
 | 10 | **Could a tampered frame crash the service?** | No. Tested four ways — flipped ciphertext bit, flipped tag, substituted nonce, total garbage — and the worker survived all of them and delivered the next genuine message. |
 | 11 | **Does the key store protect against an attacker who has the passphrase?** | No, and it does not claim to. The threat model is an attacker who obtains the disk. See §3 of the report. |
-| 12 | **How does this integrate with the TCP service?** | Through the envelope codec, which wraps Member 4's hybrid format, so the pipeline carries the production wire format. The remaining item is loading the server's RSA key from the store so the pinned fingerprint survives a restart. |
+| 12 | **How does this integrate with the TCP service?** | Two ways. The envelope codec wraps Member 4's hybrid format, so the pipeline carries the production wire format; `ThreadedSecureClient` bridges the queues to the live socket for `python main.py threaded`. And the server's RSA keypair is loaded from the encrypted store at startup, so its pinned fingerprint survives restarts — verified by a restart test and a negative control with an ephemeral key. |
 | 13 | **Isn't the throughput ceiling a design flaw?** | No, and the free-threaded measurement is what proves it. If the ceiling were caused by the design, removing the GIL would not have moved it. It moved by 2.8× with the same code and the same ordering guarantee, so the ceiling was the runtime's. The design's own cost is small. |
-| 14 | **Should we ship on the free-threaded build then?** | It works — 232 tests pass under `-W error` and both demos run on it — but I would not make it the project default. It is a separate install rather than a normal `python3.14`, and a teammate's setup failing on presentation day costs more than 2.8× of a number nobody grades. Keep the default GIL-enabled and report the free-threaded figure as a measured finding. |
+| 14 | **Should we ship on the free-threaded build then?** | It works — 236 tests pass under `-W error` and both demos run on it — but I would not make it the project default. It is a separate install rather than a normal `python3.14`, and a teammate's setup failing on presentation day costs more than 2.8× of a number nobody grades. Keep the default GIL-enabled and report the free-threaded figure as a measured finding. |
 | 15 | **Why is pycryptodome pinned to exactly 4.7.0?** | Because every measured figure in the report was taken on that version. It binds to OpenSSL through ctypes rather than C extensions, which is why the absolute throughput is what it is — 79–81 % of an EAX message is the bridge, not the AES block. Pinning stops a teammate installing a build whose bridge behaves differently. |
 | 16 | **You said the ceiling was the design earlier in the talk, then the GIL. Which is it?** | Both, and the measurements separate them. The *shape* — flat with producer count, one decryption stage as the bottleneck — is the design, and it is deliberate. The *absolute* ceiling was mostly the GIL. The three-interpreter table is how I tell them apart rather than guessing. |
