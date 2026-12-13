@@ -207,6 +207,7 @@ stateDiagram-v2
 |---|---|---|
 | **O1** | 16 producers × 250 messages | **4 000 sent, 4 000 received, 4 000 unique, 0 lost** |
 | | median throughput | **2 846 msg/s** |
+| | same pipeline, free-threaded build | **7 325 msg/s** — 2.8× |
 | **O2** | 4 hostile frames injected | **4 rejected, worker alive, next genuine message delivered** |
 | **O3** | raw key searched across the store directory | **not found**; wrong passphrase rejected; metadata and blob edits both detected |
 | **O4** | rotate / revoke / expire / delete | **all enforced**, including refusal to reactivate a revoked key |
@@ -216,53 +217,70 @@ stateDiagram-v2
 | Operation | Cost |
 |---|---|
 | PBKDF2 (600 000 iterations) | 91 ms — paid **once per store** |
-| `load_key` (cached) | **0.007 ms** per message |
-| `load_key` (uncached) | 8.6 ms per message |
+| `load_key` (cached) | **0.004 ms** per message |
+| `load_key` (uncached) | 4.6 ms per message |
 
 > **Speaker notes.** The headline is O1: four thousand messages across sixteen
 > concurrent producer threads with zero loss, zero duplication and zero reordering. The
-> second headline is on the right of the table: 0.007 milliseconds per key lookup. That
-> is the number that justifies the design on the previous slide — it is about seventeen
-> thousand times cheaper than deriving a key per message would have been, which is what
-> lets me use the OWASP-recommended iteration count and still serve two thousand
-> messages a second.
+> second headline is on the right of the table: 0.004 milliseconds per key lookup. That
+> is the number that justifies the design on the previous slide — it is about
+> twenty-three thousand times cheaper than deriving a key per message would have been,
+> which is what lets me use the OWASP-recommended iteration count and still serve
+> twenty-eight hundred messages a second.
+>
+> The third row is the one I want them to notice: the *same* pipeline on the
+> free-threaded build does 7 325 messages a second. That is the subject of the next
+> slide, and it is the reason I no longer believe the throughput ceiling was my design.
 
 ---
 
-## Slide 8 — Analysis: the finding that shaped the design
+## Slide 8 — Analysis: the ceiling was the GIL, not the design
 
-**Throughput does not scale with producers — and that is correct**
+**The same design, 2.8× the throughput, once the GIL is gone**
 
-| Configuration | 2 000 messages | Throughput |
-|---|---|---|
-| Raw AES-EAX, no threads, no queues | 416 ms | 4 805 msg/s |
-| Through the two-thread pipeline | 686 ms | 2 917 msg/s |
-| **4** encryption workers + 1 decryption worker | 652 ms | **3 069 msg/s** |
+| Build | GIL | AES-EAX (1 thread) | Full pipeline | Pipeline ÷ serial |
+|---|---|---|---|---|
+| Python 3.12.13 | on | 11 650 ops/s | 3 316 msg/s | 0.57× |
+| Python 3.14.10 | on | 9 381 ops/s | 2 634 msg/s | 0.56× |
+| **Python 3.14 free-threaded** | **off** | 10 273 ops/s | **7 325 msg/s** | **1.43×** |
 
-- Pipeline overhead: **1.65×** the raw cryptography — the price of moving it off the application thread
-- **Four encryption workers buy almost nothing (1.05×, consistent across 7 runs)** — one decryption worker and the GIL are the limit
-- So the single worker per direction is not a simplification — **it is what the measurement supports**
-- And it is what gives a *total order* per direction, on which the replay counter depends
+- **On both GIL builds the pipeline runs at 0.56× of serial** — 44 % *slower* than doing the same crypto on one thread. The workers fight for the GIL and every queue handoff forces a context switch
+- **On the free-threaded build the same code reaches 1.43× of serial** — encryption and decryption genuinely overlap
+- The **ordering guarantee is unchanged** on all three — so the design imposes no avoidable cost of its own
+- 4 encryption workers give **1.03×, 1.06×, 1.08×** on the three builds — the encryption-worker count is not the lever in any configuration; the single *decryption* stage is the structural bottleneck
 
-> **Speaker notes.** I want to spend a moment on this because it is the result I found
-> most interesting and it is a *negative* result. The obvious instinct is that sixteen
-> producers should be faster than one, and when the throughput was flat I assumed a bug.
-> Measuring the alternatives showed the opposite: adding encryption workers gives
-> 1.05× — about 5 %, measured seven times with the configurations alternated to
-> cancel out drift in machine load — because the single decryption worker that
-> consumes their output is the limit, and the GIL prevents the Python layer from
-> running in parallel. So the flat curve is not a defect. The single-worker design is
-> what the measurement supports, and it buys a total ordering per direction, which the
-> replay counter depends on. A worker pool would have cost the ordering guarantee to
-> buy five per cent.
+> **Speaker notes.** This is the slide I would lead with, because it is the one where
+> the analysis actually changed my own mind. The obvious instinct is that sixteen
+> producers should be faster than one, and when throughput was flat I assumed a bug.
+> Measuring the alternatives showed something more interesting than a bug.
 >
-> One honesty note if it comes up, because it is the kind of thing that looks like a
-> weakness until you explain it. An earlier measurement gave 0.96×, meaning no gain at
-> all — a single sample. Repeating it properly is what turned that into 1.05×. I then
-> ran the whole benchmark on a second Python version and got 1.06×, so the ratio
-> holds across interpreters even though the absolute numbers differ by about 15 %.
-> The argument depends on the ratio, not the absolute throughput, and the ratio is
-> the part I can defend.
+> On both GIL builds the pipeline is *slower than doing the cryptography serially* —
+> 0.56× of serial. That is not a design property, it is the GIL: the two workers
+> contend for it and every queue handoff forces a context switch. Then I ran the same
+> code, with the same single worker per direction and the same total ordering
+> guarantee, on Python 3.14's free-threaded build, and it reached 1.43× of serial and
+> 2.8× the throughput. Encryption and decryption genuinely overlapped.
+>
+> That is the argument. If the ceiling had been caused by my design, removing the
+> GIL would not have moved it. It moved by a factor of 2.8. So the design imposes no
+> avoidable cost of its own — the cost was the runtime.
+>
+> And the 4-worker result is the other half of the evidence. Adding encryption
+> workers gives between 1.03× and 1.08× on all three builds, including the one that
+> removes the GIL. The bottleneck is the single *decryption* stage, which is exactly
+> the stage the ordering guarantee needs to be single. A worker pool would have
+> destroyed the ordering guarantee to buy five per cent.
+>
+> One honesty note if it comes up. An earlier single-sample measurement gave 0.96×,
+> meaning no gain at all. Repeating the comparison seven times with the
+> configurations alternated to cancel out drift in machine load is what turned that
+> into the stable 1.03–1.08× above. I would rather report the number I can defend
+> than the stronger one I cannot.
+>
+> The free-threaded build is not the default, and the versions differ slightly —
+> 3.14.10 GIL-enabled against 3.14.6 free-threaded. A patch difference cannot explain
+> a factor of 2.8, but I would rather state both versions than imply they were
+> identical. The suite passes on both under `-W error`.
 
 ---
 
@@ -272,16 +290,19 @@ stateDiagram-v2
 - Single-machine measurements — the *shape* should reproduce, the absolute numbers will not
 - Synthetic in-process load — not a network benchmark
 - Local filesystem only — `os.replace` atomicity is POSIX behaviour
+- The free-threaded result needs a non-default interpreter build — measured finding, not a requirement
 
 **Conclusions**
 - O1–O4 all met, with the negative results as informative as the positive ones
 - The strongest single property: **a revoked key cannot be resurrected**
 - The clearest design payoff: rotation takes effect **on the next message**, because the
   worker fetches the key through a callable evaluated per message
+- The most useful correction: **the throughput ceiling was the GIL, not the design** — same code, 2.8× once it is gone
 
 **Next**
 - Index-level HMAC, so a `status` edit is detected too
 - Load the server's RSA key from the store — fixes the "server key changed on restart" defect
+- Make the free-threaded build a supported configuration — 2.8× with no code change, and the suite already passes on it
 - Benchmark on a second platform and with real socket I/O
 
 > **Speaker notes.** I want to end on the limits rather than hide them, because I think
@@ -319,8 +340,8 @@ Slide 8. Say so and move on — do not debug live.
 
 | # | Likely question | Answer |
 |---|---|---|
-| 1 | **Why not just use a thread pool instead of a single worker per direction?** | Measured: four encryption workers gave 1.05× — about 5 %, consistent across seven runs. One decryption worker and the GIL are the limit. A pool would also destroy the total ordering per direction, which the replay counter depends on. |
-| 2 | **Is a single worker a bottleneck?** | Yes, by design, and the cost is measured: the ceiling is ~2 650 msg/s regardless of producer count. For this workload that ceiling is far above what the service needs, and the alternative buys five per cent at the price of the ordering guarantee. |
+| 1 | **Why not just use a thread pool instead of a single worker per direction?** | Measured on three interpreters: four encryption workers gave 1.03×, 1.06× and 1.08×. The bottleneck is the single *decryption* stage, not the encryption workers, and that stage is single precisely because the ordering guarantee needs it. A pool would destroy the total ordering per direction to buy five per cent. |
+| 2 | **Is a single worker a bottleneck?** | Yes, and the cost is measured — but the ceiling is not only the design. On both GIL builds the pipeline ran at 0.56× of serial; on the free-threaded build the same code ran at 1.43× of serial and 2.8× the throughput. Most of the ceiling was the GIL. |
 | 3 | **Why is the metadata not encrypted too?** | Because listing and revocation must work *without* the passphrase. If the index were sealed, a compromised key could not be shut off. The material is sealed; the metadata is authenticated by being bound to each blob as associated data. |
 | 4 | **What stops someone editing `status: REVOKED` back to `ACTIVE`?** | Two things: `load_key` refuses revoked records regardless, and revocation deletes the material by default, so there is nothing left to resurrect. An index-level HMAC would close the gap fully — it is listed as future work. |
 | 5 | **Why PBKDF2 rather than bcrypt or Argon2?** | The interface contract allows any of them. PBKDF2 with 600 000 iterations is the OWASP recommendation and is implemented in the standard library, so it has no platform dependency. Argon2 would be preferable if a dependency were acceptable. |
@@ -331,3 +352,7 @@ Slide 8. Say so and move on — do not debug live.
 | 10 | **Could a tampered frame crash the service?** | No. Tested four ways — flipped ciphertext bit, flipped tag, substituted nonce, total garbage — and the worker survived all of them and delivered the next genuine message. |
 | 11 | **Does the key store protect against an attacker who has the passphrase?** | No, and it does not claim to. The threat model is an attacker who obtains the disk. See §3 of the report. |
 | 12 | **How does this integrate with the TCP service?** | Through the envelope codec, which wraps Member 4's hybrid format, so the pipeline carries the production wire format. The remaining item is loading the server's RSA key from the store so the pinned fingerprint survives a restart. |
+| 13 | **Isn't the throughput ceiling a design flaw?** | No, and the free-threaded measurement is what proves it. If the ceiling were caused by the design, removing the GIL would not have moved it. It moved by 2.8× with the same code and the same ordering guarantee, so the ceiling was the runtime's. The design's own cost is small. |
+| 14 | **Should we ship on the free-threaded build then?** | It works — 228 tests pass under `-W error` and both demos run on it — but I would not make it the project default. It is a separate install rather than a normal `python3.14`, and a teammate's setup failing on presentation day costs more than 2.8× of a number nobody grades. Keep the default GIL-enabled and report the free-threaded figure as a measured finding. |
+| 15 | **Why is pycryptodome pinned to exactly 4.7.0?** | Because every measured figure in the report was taken on that version. It binds to OpenSSL through ctypes rather than C extensions, which is why the absolute throughput is what it is — 79–81 % of an EAX message is the bridge, not the AES block. Pinning stops a teammate installing a build whose bridge behaves differently. |
+| 16 | **You said the ceiling was the design earlier in the talk, then the GIL. Which is it?** | Both, and the measurements separate them. The *shape* — flat with producer count, one decryption stage as the bottleneck — is the design, and it is deliberate. The *absolute* ceiling was mostly the GIL. The three-interpreter table is how I tell them apart rather than guessing. |

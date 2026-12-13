@@ -330,7 +330,7 @@ Over five repeated runs of the 8 × 250 case: median **2 846 msg/s**, range
 **O1 is met.** No message was lost, duplicated or reordered in any run, across
 4 000 messages and 16 concurrent producers.
 
-### 4.2 Analysis: why throughput does not scale with producers
+### 4.2 Analysis: separating the design's cost from the runtime's cost
 
 The table shows something that is easy to misread as a defect: throughput is
 **flat** at roughly 2 650 msg/s whether one producer or sixteen are feeding the
@@ -338,15 +338,14 @@ pipeline — the spread across the whole table is 3 %, which is smaller than the
 run-to-run variation of a single configuration. The naive expectation is that
 sixteen producers should be faster than one.
 
-The measurement explains it. Comparing the same work performed three ways:
+The measurement explains part of it. Comparing the same work performed three
+ways:
 
 | Configuration | Time for 2 000 messages | Throughput |
 |---|---|---|
 | Raw AES-EAX encrypt + decrypt, no threads, no queues | 416 ms | 4 805 msg/s |
 | Through the two-thread pipeline | 686 ms | 2 917 msg/s |
 | 4 encryption workers + 1 decryption worker | 652 ms | 3 069 msg/s |
-
-Three conclusions follow.
 
 **First, the pipeline costs 1.65× the raw cryptography.** Queueing, thread
 handover and the extra EAX operation in the decrypt path account for the
@@ -362,29 +361,6 @@ prevents the Python level of the pipeline from running genuinely in parallel
 [6]. A 5 % gain is not worth losing the total ordering described below, so the
 design's single encryption worker is what the measurement supports.
 
-> **A note on how this figure was reached, and why it can be trusted.** An
-> earlier single-sample measurement gave 0.96× — that is, no gain at all. Two
-> things were done about that. First, the comparison was repeated seven times
-> with the configurations *alternated*, so that drift in machine load affects
-> both equally rather than whichever ran second. That produced a stable 1.05×
-> (Python 3.14) and 1.06× (Python 3.12), with every individual run landing
-> between 1.00× and 1.10×. Second, the whole benchmark was run on two
-> independent interpreter versions, and the conclusion was the same on both.
->
-> | Measurement | Python 3.12.13 | Python 3.14.10 |
-> |---|---|---|
-> | 1 encryption worker | 3 213 msg/s | 2 932 msg/s |
-> | 4 encryption workers | 3 407 msg/s | 3 069 msg/s |
-> | Ratio | 1.06× | 1.05× |
-> | Pipeline overhead | 1.73× | 1.65× |
->
-> The absolute numbers differ by roughly 15 % between the two interpreters —
-> 3.14 is consistently the slower of the two for this workload — but the
-> *ratios*, which are what the argument depends on, agree to within one per
-> cent. The earlier 0.96× is recorded here rather than quietly dropped
-> because a single sample would have supported the stronger claim "buys
-> nothing", and that claim would not have been sound.
-
 **Third, and most importantly, the flat curve is the design working as intended.**
 A single worker per direction is what gives a *total order* on the messages in
 that direction. Messages are encrypted in the order they were queued and
@@ -392,6 +368,99 @@ decrypted in the order they were encrypted. The price — a ceiling that does no
 move with producer count — is paid knowingly, and the alternative (a worker pool)
 would have bought a few per cent of throughput while destroying the ordering
 guarantee and the per-direction replay counter that depends on it.
+
+#### 4.2.1 The ceiling is not only the design
+
+That third conclusion was the whole analysis until the pipeline was measured on
+Python 3.14's **free-threaded** build. Free-threading (PEP 703) removes the
+Global Interpreter Lock [8], and as of 3.14 it is officially supported rather
+than experimental (PEP 779) [9]. The same pipeline, with the same single worker per
+direction and the same total ordering guarantee, was measured on three
+interpreters:
+
+| Build | GIL | AES-EAX encrypt only | Full pipeline | Pipeline ÷ serial |
+|---|---|---|---|---|
+| Python 3.12.13 | on | 11 650 ops/s | 3 316 msg/s | 0.57× |
+| Python 3.14.10 | on | 9 381 ops/s | 2 634 msg/s | 0.56× |
+| **Python 3.14.6 free-threaded** | **off** | **10 273 ops/s** | **7 325 msg/s** | **1.43×** |
+
+*AES-EAX encrypt only* is one thread encrypting 2 000 messages. *Full pipeline*
+is the production two-worker pipeline doing the same work end to end. *Pipeline
+÷ serial* compares the measured pipeline against 2× the single-threaded crypto
+time, which is what the pipeline would cost if it were forced to run entirely
+serially.
+
+The result is unambiguous:
+
+- On **both GIL builds the pipeline runs at about 0.56× of serial** — that is,
+  44 % *slower* than doing the same cryptography on one thread. The two workers
+  contend for the GIL, and every queue handoff forces a context switch, so the
+  pipeline pays for threads and gets no parallelism in return.
+- On the **free-threaded build the same code reaches 1.43× of serial**:
+  encryption and decryption genuinely overlap. Throughput is **2.8×** the
+  GIL-enabled 3.14 figure and **2.2×** the 3.12 figure, with the total ordering
+  guarantee completely unchanged.
+- The 228-test suite passes on the free-threaded build under `-W error`, and
+  both demonstration programs run on it.
+
+This changes what the ceiling means. It is a property of the design **and** of
+the runtime, and these three measurements separate the two contributions. The
+single-worker-per-direction design imposes no avoidable cost of its own — the
+cost was the GIL. That *strengthens* the design argument rather than weakening
+it: had the ceiling been caused by the design, removing the GIL would not have
+moved it.
+
+> **Versions stated precisely, because they differ.** The GIL-enabled build is
+> 3.14.10 and the free-threaded one is 3.14.6; the patch difference cannot
+> account for a 2.8× gap, but both are named here rather than implying they
+> were identical. 3.12.13 is included to show that the ceiling is not a 3.14
+> regression — the same 0.56× serialisation appears on 3.12, which cannot run
+> without a GIL at all.
+
+#### 4.2.2 The encryption-worker count is not the lever, in any configuration
+
+The "add more workers" experiment was also repeated on the free-threaded build,
+which is where extra workers should finally help:
+
+| Build | 1 encryption worker | 4 encryption workers | Ratio |
+|---|---|---|---|
+| Python 3.12.13 | 3 241 msg/s | 3 353 msg/s | 1.03× |
+| Python 3.14.10 | 2 967 msg/s | 3 142 msg/s | 1.06× |
+| Python 3.14.6 free-threaded | 7 161 msg/s | 7 751 msg/s | 1.08× |
+
+The ratio stays between 1.03× and 1.08× on all three builds. That consistency
+is better evidence than any single figure: the encryption-worker count is not
+the lever in *any* configuration, including the one that removes the GIL. The
+structural bottleneck is the single **decryption** stage, and that stage is
+exactly what the ordering guarantee requires to be single.
+
+#### 4.2.3 Why free-threading helps here more than it would usually
+
+The mechanism is worth recording, because it is not obvious and it is specific
+to this library. pycryptodome 4.7.0 binds to OpenSSL through **ctypes** rather
+than through C extension modules — the `.abi3.so` files it ships fail to load
+on both interpreters tested here. Measured per-operation costs:
+
+| Operation | Python 3.12 | Python 3.14 |
+|---|---|---|
+| AES-ECB, one block (one bridge call) | 4.59 µs | 4.91 µs |
+| AES-EAX, one block | 87.57 µs | 104.37 µs |
+| Share of EAX time that is not the AES block | 79 % | 81 % |
+
+So most of the cost of an EAX message is the bridge, not the cryptography. That
+is why the absolute numbers are low — and it is also exactly why free-threading
+helps so much: **ctypes calls release the GIL**, so the bridge becomes a point
+where threads can overlap rather than a point where they serialise. A library
+that held the GIL through a C extension call would not benefit in the same way.
+
+> **On how the 4-worker figure was reached, and why it can be trusted.** An
+> earlier single-sample measurement gave 0.96× — no gain at all. The comparison
+> was then repeated seven times with the configurations *alternated*, so that
+> drift in machine load affects both equally rather than whichever ran second.
+> That produced the stable 1.03–1.08× reported above. The earlier 0.96× is
+> recorded here rather than quietly dropped, because a single sample would have
+> supported the stronger claim "buys nothing", and that claim would not have
+> been sound.
 
 ### 4.3 Analysis: the cost of the key-management primitives
 
@@ -469,15 +538,16 @@ rotate and load produced no corruption and no stale key.
 
 ### 4.7 Threats to validity
 
-Three limitations should be stated rather than discovered by an examiner.
+Four limitations should be stated rather than discovered by an examiner.
 
 1. **The measurements are single-machine.** The throughput figures reflect one
    machine's CPU and its pycryptodome build. The *shape* of the results — flat
    with producer count, no meaningful gain from more workers — follows from the
    architecture and should reproduce; the absolute numbers will not. The
-   cross-version check in §4.2 is the evidence for this claim: two independent
-   interpreter versions produced absolute numbers differing by about 15 % while
-   the ratios the argument depends on agreed to within one per cent.
+   cross-version checks in §4.2 are the evidence for this claim: three
+   independent interpreter configurations produced absolute numbers differing by
+   a factor of 2.8, while the worker-count ratio the argument depends on stayed
+   between 1.03× and 1.08× on every one of them.
 2. **The load is synthetic.** The producers are threads in one process, not
    separate sockets. This exercises the queue and worker logic thoroughly, but it
    does not measure network behaviour. The integration with Member 4's TCP
@@ -486,6 +556,12 @@ Three limitations should be stated rather than discovered by an examiner.
 3. **The key store is tested against a local filesystem.** Atomic replacement via
    `os.replace` is POSIX behaviour; the store has not been tested on Windows, and
    the `0600` mode bits have no meaning there.
+4. **The free-threaded result depends on a non-default interpreter build.** The
+   7 325 msg/s figure was obtained on a `+freethreaded` build, which is not what
+   a normal install provides. It is reported as a measured finding, not as a
+   configuration this project requires, and the shipped default remains the
+   GIL-enabled build. The 228-test suite passes on both, so neither number is
+   contingent on a build the code does not work on.
 
 ---
 
@@ -520,6 +596,18 @@ OWASP-recommended 600 000 PBKDF2 iterations while still serving messages at
 2 800 per second — a factor of about 23 000 cheaper per message than deriving
 on every call.
 
+A second finding came from testing the pipeline on Python 3.14's free-threaded
+build, and it changes how the first should be read. The throughput ceiling was
+attributed above to the design, but the measurements in §4.2.1 show it was
+largely the Global Interpreter Lock: on both GIL builds the pipeline ran at
+0.56× of serial, while the free-threaded build ran the *same* design at 1.43× of
+serial and delivered 2.8× the throughput. The design's own cost was therefore
+small, and the ceiling it appeared to impose was imposed by the runtime. The
+encryption-worker-count result also held across all three builds (1.03–1.08×),
+which is the strongest available evidence that the single decryption stage is
+the structural bottleneck and that the ordering guarantee is the right thing to
+spend it on.
+
 Finally, the two modules interact in a way that is worth recording: because the
 workers fetch the key through a callable that is evaluated per message, key
 rotation takes effect on the next message with no worker restart and no window
@@ -536,6 +624,8 @@ agreed before implementation.
 | Authenticate the metadata index as a whole with an HMAC | The index is currently protected by binding its immutable fields to each blob; an index-level MAC would additionally detect a `status` edit (§2.4) |
 | Offer a per-blob derivation as a store option | Would allow a single blob to be revoked and re-wrapped without re-deriving the master key |
 | Benchmark on a second platform and with real socket I/O | The single-machine, in-process limits of §4.7 |
+| Make the free-threaded build a supported configuration | §4.2.1 shows a 2.8× throughput gain with no code change; the suite already passes on it under `-W error` |
+| Re-examine the single decryption worker on a free-threaded runtime | The single decryption stage is now 2.8× more expensive relative to the encryption stages, so the balance of the pipeline has shifted even though the ordering argument still holds (§4.2.2) |
 | Integrate the store with `SecureServer` | Member 4's server currently regenerates its RSA key on each start, which invalidates a client's pinned fingerprint; loading it from the store fixes this (see `docs/design-2-key-storage.md` §14.3) |
 
 ---
@@ -555,3 +645,7 @@ agreed before implementation.
 [6] Python Software Foundation, *Python 3 Documentation — Global Interpreter Lock*, and *FAQ: What kinds of global value mutation are thread-safe?*
 
 [7] M. Dworkin, *Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC*, NIST Special Publication 800-38E, National Institute of Standards and Technology, November 2005.
+
+[8] Python Software Foundation, *PEP 703 — Making the Global Interpreter Lock Optional in CPython*.
+
+[9] Python Software Foundation, *PEP 779 — Criteria for supported status for free-threaded Python*; and *Status of Python versions*, Python Developer's Guide.

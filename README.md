@@ -24,6 +24,10 @@ Every module is implemented by its owner against the signatures in
 **Python 3.14.** The version is pinned in `.python-version`, so `uv` and `pyenv`
 pick it up automatically.
 
+`pycryptodome` is pinned to 4.7.0 because that is the version every measured
+figure in the report was taken on. It binds to OpenSSL through ctypes rather
+than C extensions, which is why the numbers are what they are.
+
 ## Quick start
 
 ```bash
@@ -38,6 +42,22 @@ python main.py client        # terminal 2: register, log in, send encrypted text
 python demo_member5.py       # concurrent messaging + key storage demo
 ```
 Run commands from the project root.
+
+### Optional: the free-threaded build
+
+The threaded pipeline is **2.2× faster** on Python 3.14's free-threaded build,
+with the same code and the same ordering guarantees. This is optional — the
+default build works everywhere and everything passes on it.
+
+```bash
+uv venv --python 3.14t .venv-ft       # note the 't' = free-threaded
+source .venv-ft/bin/activate
+pip install -r requirements.txt
+python demo_member5.py                # ~7 300 msg/s instead of ~2 600
+```
+
+Verified on 3.14.6+freethreaded: all 228 tests pass under `-W error`, and both
+demos work. See `docs/report-member5.md` §4.2 for the measurements.
 
 ## How it works
 

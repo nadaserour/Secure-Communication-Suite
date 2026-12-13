@@ -439,6 +439,13 @@ implementing, and all of them are covered by tests.
 
 ### 16.1 Verified behaviour
 
+> The figures below are a single historical run from the original development
+> environment, kept here as a record of what was checked rather than as a
+> performance claim. The current, repeated measurements — including the
+> comparison against Python 3.14's free-threaded build, which delivers 2.8× the
+> throughput with the same ordering guarantees — are in
+> `docs/report-member5.md` §4.2.
+
 ```
 Concurrent pipeline: 8 producers x 250 messages
   2000 messages, 2000 unique, 0 duplicates
