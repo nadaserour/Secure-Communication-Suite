@@ -2,18 +2,22 @@
 
   python main.py demo                      # self-contained walkthrough (best for presentations)
   python main.py server [--port 5050]      # run the secure service
-  python main.py client [--port 5050]      # interactive client
+  python main.py client [--port 5050]      # interactive client (synchronous)
+  python main.py threaded [--port 5050]    # interactive client via Member 5's threaded pipeline
 """
 import argparse
 import getpass
 import os
 import sys
 import tempfile
+import threading
+import time
 
 from config import settings
 from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import UserAuth
 from src.communication.message_handler import MessageError, build_message, open_message
+from src.communication.pipeline_client import ThreadedSecureClient
 from src.communication.secure_channel import ChannelError, SecureClient, SecureServer, fingerprint
 from src.cryptography import asymmetric
 from src.utils.serialization import b64d, b64e, loads, dumps
@@ -32,8 +36,8 @@ def run_server(args):
         print("\nbye")
 
 
-def run_client(args):
-    client = SecureClient(args.host, args.port, pin_path=settings.SERVER_PIN_FILE)
+def run_client(args, client_class=SecureClient):
+    client = client_class(args.host, args.port, pin_path=settings.SERVER_PIN_FILE)
     try:
         print("Server fingerprint:", client.connect())
         while True:
@@ -57,6 +61,16 @@ def run_client(args):
         print("Error:", exc)
     finally:
         client.close()
+
+
+def run_threaded_client(args):
+    """Same interactive client, but encryption/decryption run on worker threads.
+
+    Requests go: application -> EncryptionWorker -> writer thread -> socket, and
+    replies return the mirror way through ThreadedSecureClient (Member 5).
+    """
+    print("Threaded client: crypto runs on pipeline worker threads (Member 5).")
+    run_client(args, ThreadedSecureClient)
 
 
 def _flip_byte(envelope: bytes) -> bytes:
@@ -114,17 +128,60 @@ def run_demo(_args=None):
     c2.connect()
     print("reuse old token on a new connection:", c2.request({"action": "whoami", "token": old_token}))
     c2.close()
+
+    print("\n=== 4. Threaded pipeline over the live channel (Member 5) ===")
+    print("Same encrypted channel, but requests are encrypted by an EncryptionWorker")
+    print("thread, framed onto the socket by a writer thread, and replies decrypted")
+    print("by a DecryptionWorker. Many producer threads share the one pipeline.")
+    tc = ThreadedSecureClient(host, port, pin_path=pin)
+    print("Server fingerprint:", tc.connect())
+    print("register:", tc.register("carol", "Passw0rd123"))
+    print("login ok:", {k: v for k, v in tc.login("carol", "Passw0rd123").items() if k != "token"})
+
+    producers, each = 4, 25
+    replies, lock = [], threading.Lock()
+
+    def produce(index):
+        for n in range(each):
+            resp = tc.echo(f"producer-{index}-message-{n}")
+            with lock:
+                replies.append(resp.get("echo"))
+
+    threads = [threading.Thread(target=produce, args=(i,)) for i in range(producers)]
+    started = time.perf_counter()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed = time.perf_counter() - started
+
+    sent = producers * each
+    expected = {f"producer-{i}-message-{n}" for i in range(producers) for n in range(each)}
+    echoes = [r for r in replies if r is not None]
+    print(f"  {sent} echoes sent concurrently -> {len(replies)} replies, "
+          f"{len(echoes)} of them echoes, {len(set(echoes))} distinct values")
+    print(f"  every message accounted for: {set(echoes) == expected} "
+          f"({elapsed:.2f} s of request/response round trips over the channel)")
+    print("  pipeline while connected:", tc.pipeline_stats())
+    print("logout:", tc.logout())
+    tc.close()
+    after = tc.pipeline_stats()
+    print("  pipeline threads after close:",
+          {k: v for k, v in after.items() if k.endswith("_alive")},
+          "(the server closed the connection after logout, as designed)")
+
     server.stop()
     print("\nDemo finished.")
 
 
 def main():
     p = argparse.ArgumentParser(description="Secure Communication Suite")
-    p.add_argument("mode", choices=["demo", "server", "client"])
+    p.add_argument("mode", choices=["demo", "server", "client", "threaded"])
     p.add_argument("--host", default=settings.DEFAULT_HOST)
     p.add_argument("--port", type=int, default=settings.DEFAULT_PORT)
     args = p.parse_args()
-    {"demo": run_demo, "server": run_server, "client": run_client}[args.mode](args)
+    {"demo": run_demo, "server": run_server, "client": run_client,
+     "threaded": run_threaded_client}[args.mode](args)
 
 
 if __name__ == "__main__":

@@ -676,3 +676,137 @@ def test_key_rotation_takes_effect_without_restarting_the_worker(tmp_path):
 
     sender.stop(timeout=5)
     receiver.stop(timeout=5)
+
+
+# ---------------- the pipeline wired into the live TCP channel ----------------
+# ThreadedSecureClient runs the same pipeline (EncryptionWorker -> writer thread
+# -> socket -> reader thread -> DecryptionWorker) against Member 4's server,
+# reusing SecureClient's handshake and pinning unchanged.
+from src.communication.pipeline_client import ThreadedSecureClient
+
+
+def _threaded_client(service):
+    _server, host, port, pin = service
+    client = ThreadedSecureClient(host, port, pin_path=str(pin))
+    client.connect()
+    return client
+
+
+def test_threaded_client_round_trip(service):
+    """Register, login, whoami, echo and logout over the pipeline."""
+    client = _threaded_client(service)
+    assert client.register("alice", "Passw0rd123")["ok"]
+    assert not client.login("alice", "wrong-pass1")["ok"]
+    assert client.login("alice", "Passw0rd123")["ok"]
+    assert client.whoami()["user"] == "alice"
+    reply = client.echo("hello through the threaded pipeline")
+    assert reply["ok"] and reply["echo"] == "hello through the threaded pipeline"
+    assert not client.errors()
+    assert client.logout()["ok"]
+    client.close()
+
+
+def test_threaded_client_concurrent_producers_lose_nothing(service):
+    """Many threads share one pipeline; every message must come back exactly once.
+
+    Replies are paired strictly in stream order, so a thread may receive another
+    thread's echo. The guarantee under test is therefore multiset equality - no
+    message lost, duplicated or corrupted - not per-thread pairing.
+    """
+    client = _threaded_client(service)
+    client.register("alice", "Passw0rd123")
+    client.login("alice", "Passw0rd123")
+
+    producers, each = 8, 25
+    replies, problems = [], []
+    lock = threading.Lock()
+
+    def produce(index):
+        for n in range(each):
+            try:
+                reply = client.echo(f"producer-{index}-message-{n}")
+                with lock:
+                    replies.append(reply.get("echo"))
+            except Exception as exc:                       # pragma: no cover - failure path
+                with lock:
+                    problems.append(f"p{index}-m{n}: {type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=produce, args=(i,)) for i in range(producers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert all(not t.is_alive() for t in threads), "a producer thread hung"
+    assert not problems
+    sent = producers * each
+    assert len(replies) == sent
+    echoes = [r for r in replies if r is not None]
+    expected = {f"producer-{i}-message-{n}" for i in range(producers) for n in range(each)}
+    assert set(echoes) == expected
+    assert len(echoes) == len(set(echoes)), "a message was duplicated"
+    assert not client.errors()
+
+    stats = client.pipeline_stats()
+    assert stats["encryption_worker_alive"] and stats["decryption_worker_alive"]
+    assert stats["writer_alive"] and stats["reader_alive"] and not stats["failed"]
+    client.logout()
+    client.close()
+
+
+def test_threaded_client_close_stops_every_thread(service):
+    """close() leaves no pipeline thread running, and the client refuses further use."""
+    client = _threaded_client(service)
+    client.register("alice", "Passw0rd123")
+    client.login("alice", "Passw0rd123")
+    assert client.echo("before close")["ok"]
+
+    client.close()
+    stats = client.pipeline_stats()
+    for key in ("encryption_worker_alive", "decryption_worker_alive",
+                "writer_alive", "reader_alive"):
+        assert stats[key] is False, f"{key} still alive after close()"
+    assert not client.connected
+    with pytest.raises(ChannelError):
+        client.echo("after close")
+    client.close()                                         # closing twice is fine
+
+
+def test_threaded_client_raises_on_a_garbage_frame():
+    """A hostile server frame must surface as ChannelError, not a hang or a crash."""
+    _private, public = asymmetric.generate_rsa_keypair(2048)
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def serve_garbage():
+        conn, _addr = listener.accept()
+        try:
+            if loads(recv_frame(conn)).get("type") != "hello":
+                return
+            send_frame(conn, dumps({"type": "server_hello", "public_key": public.decode()}))
+            if loads(recv_frame(conn)).get("type") != "key_exchange":
+                return
+            send_frame(conn, b"this is not an encrypted envelope at all")
+            time.sleep(0.2)
+        except Exception:
+            pass
+        finally:
+            conn.close()
+            listener.close()
+
+    threading.Thread(target=serve_garbage, daemon=True).start()
+    client = ThreadedSecureClient("127.0.0.1", port, timeout=5)
+    client.connect()
+    started = time.monotonic()
+    with pytest.raises(ChannelError):
+        client.request({"action": "whoami"})
+    # The failure must surface promptly - from the decryption worker's error
+    # report - rather than after the full request timeout.
+    assert time.monotonic() - started < 5
+    client.close()
+    stats = client.pipeline_stats()
+    assert not stats["writer_alive"] and not stats["reader_alive"]
+    assert not stats["encryption_worker_alive"] and not stats["decryption_worker_alive"]
