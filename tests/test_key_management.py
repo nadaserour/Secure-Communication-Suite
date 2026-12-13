@@ -524,6 +524,14 @@ def test_generate_aes_key_rejects_a_non_integer():
         key_generator.generate_aes_key("32")
 
 
+def test_generate_aes_key_contract_keyword():
+    # INTERFACES.md specifies generate_aes_key(size=...). Regression test: the
+    # parameter was named key_size, so the contracted keyword raised TypeError
+    # even though every caller happened to pass the argument positionally.
+    assert len(key_generator.generate_aes_key(size=16)) == 16
+    assert len(key_generator.generate_aes_key(size=32)) == 32
+
+
 # ---------------------------------------------------------------- key exchange
 @pytest.fixture(scope="module")
 def rsa_pair():

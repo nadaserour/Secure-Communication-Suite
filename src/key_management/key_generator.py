@@ -77,28 +77,28 @@ def _validate_key_size(key_size: int) -> None:
             f"{VALID_AES_KEY_SIZES} bytes"
         )
 
-def generate_aes_key(key_size: int = DEFAULT_AES_KEY_SIZE) -> bytes:
+def generate_aes_key(size: int = DEFAULT_AES_KEY_SIZE) -> bytes:
     """Return secure random bytes.
 
     Args:
-        key_size: 16, 24 or 32 bytes (AES-128/192/256). Default 32.
+        size: 16, 24 or 32 bytes (AES-128/192/256). Default 32.
     """
-    _validate_key_size(key_size)
-    return get_random_bytes(key_size)
+    _validate_key_size(size)
+    return get_random_bytes(size)
 
 def generate_key_id() -> str:
     """Random, unguessable identifier (128-bit, hex) for a key."""
     return secrets.token_hex(16)
 
 def generate_key_record(
-    key_size: int = DEFAULT_AES_KEY_SIZE,
+    size: int = DEFAULT_AES_KEY_SIZE,
     key_type: str = KEY_TYPE_AES,
     lifetime_seconds: Optional[int] = DEFAULT_KEY_LIFETIME_SECONDS,
 ) -> KeyRecord:
     """Generate an AES key with lifecycle metadata.
 
     Args:
-        key_size: AES key size in bytes (16/24/32).
+        size: AES key size in bytes (16/24/32).
         key_type: Label for the key's role.
         lifetime_seconds: Validity period, None = no expiry.
     """
@@ -106,10 +106,10 @@ def generate_key_record(
         raise KeyGenerationError("lifetime_seconds must be positive or None")
     now = time.time()
     return KeyRecord(
-        key=generate_aes_key(key_size),
+        key=generate_aes_key(size),
         key_id=generate_key_id(),
         key_type=key_type,
-        size_bits=key_size * 8,
+        size_bits=size * 8,
         created_at=now,
         expires_at=None if lifetime_seconds is None else now + lifetime_seconds,
         status=STATUS_ACTIVE,
@@ -117,14 +117,14 @@ def generate_key_record(
 
 # used in RSA
 def generate_session_key(
-    key_size: int = DEFAULT_AES_KEY_SIZE,
+    size: int = DEFAULT_AES_KEY_SIZE,
     lifetime_seconds: Optional[int] = DEFAULT_SESSION_KEY_LIFETIME_SECONDS,
 ) -> KeyRecord:
     """
     Generate a short-lived AES session key.
     """
     return generate_key_record(
-        key_size=key_size,
+        size=size,
         key_type=KEY_TYPE_SESSION,
         lifetime_seconds=lifetime_seconds,
     )

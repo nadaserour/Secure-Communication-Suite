@@ -100,4 +100,3 @@ docs/                           design documents, report drafts and slides
 - Users are stored in `data/users.json` (hashes only), with no external database.
 - The key store is tested against a local filesystem; atomic replacement via `os.replace` is POSIX behaviour, and the `0600` mode bits have no meaning on Windows.
 - Throughput figures in the report are single-machine and use an in-process load, not real socket I/O.
-- `generate_aes_key` takes its size as the keyword `key_size`, while `INTERFACES.md` specifies `size`. Every current caller passes it positionally, so nothing breaks, but `generate_aes_key(size=32)` raises `TypeError`.
