@@ -835,3 +835,43 @@ def load_public_key(name: str, *, store_dir: str = DEFAULT_STORE_DIR) -> bytes:
     """Load an RSA public key. No passphrase needed."""
     store = KeyStorage(store_dir)
     return store.load_key(name)
+
+
+def load_or_create_rsa_keypair(name: str, passphrase: str, *,
+                               store_dir: str = DEFAULT_STORE_DIR,
+                               bits: int = 2048,
+                               owner: Optional[str] = None) -> tuple:
+    """Return ``(private_pem, public_pem, created)`` for a long-lived RSA identity.
+
+    `created` is True when a fresh pair was generated and stored by this call,
+    False when an existing one was loaded.
+
+    The private key is loaded from the store (decrypted under `passphrase`) if it
+    already exists; otherwise a pair is generated once with Member 2's
+    `asymmetric.generate_rsa_keypair`, the private key is persisted encrypted,
+    and the pair is returned. Every later call with the same passphrase returns
+    the *same* pair, which is what lets a server keep one identity - and one
+    fingerprint - across restarts.
+
+    Only the private key is stored. The public key is derived from it on load, so
+    there is a single source of truth and no partial state (a crash between two
+    saves) to repair.
+
+    A wrong passphrase raises `InvalidPassphraseError` rather than silently
+    minting a new identity: for a server key, quietly changing identity is
+    exactly the failure this exists to prevent.
+    """
+    try:
+        private_pem = load_private_key(name, passphrase, store_dir=store_dir)
+    except KeyNotFoundError:
+        from src.cryptography import asymmetric
+
+        private_pem, public_pem = asymmetric.generate_rsa_keypair(bits)
+        save_private_key(name, private_pem, passphrase,
+                         store_dir=store_dir, owner=owner)
+        return private_pem, public_pem, True
+
+    from Crypto.PublicKey import RSA
+
+    public_pem = RSA.import_key(private_pem).publickey().export_key()
+    return private_pem, public_pem, False

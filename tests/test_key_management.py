@@ -568,3 +568,47 @@ def test_unwrap_garbage_fails(rsa_pair):
 def test_wrap_rejects_an_empty_key(rsa_pair):
     with pytest.raises(ValueError):
         key_exchange.wrap_key(b"", rsa_pair[1])
+
+
+# ------------------------------------------------- persistent server identity
+def test_load_or_create_rsa_keypair_is_stable(tmp_path):
+    """The same pair comes back on every call - that is the whole point.
+
+    A server that keeps one RSA identity across restarts keeps the fingerprint
+    its clients pinned, so the 'key changed' warning never fires falsely.
+    """
+    store_dir = str(tmp_path / "keys")
+    private1, public1, created1 = key_storage.load_or_create_rsa_keypair(
+        "server.rsa", "server-passphrase-1", store_dir=store_dir, owner="server")
+    private2, public2, created2 = key_storage.load_or_create_rsa_keypair(
+        "server.rsa", "server-passphrase-1", store_dir=store_dir, owner="server")
+
+    assert created1 and not created2
+    assert (private1, public1) == (private2, public2)
+
+    # the public key really is the private key's public half
+    signature = asymmetric.rsa_sign(private1, b"identity check")
+    assert asymmetric.rsa_verify(public1, b"identity check", signature)
+
+    # and the private key never touches disk in the clear
+    for root, _dirs, files in os.walk(store_dir):
+        for name in files:
+            with open(os.path.join(root, name), "rb") as handle:
+                assert private1 not in handle.read()
+
+
+def test_load_or_create_rsa_keypair_wrong_passphrase_refuses(tmp_path):
+    """A wrong passphrase must fail loudly, never silently mint a new identity."""
+    store_dir = str(tmp_path / "keys")
+    private, public, _created = key_storage.load_or_create_rsa_keypair(
+        "server.rsa", "server-passphrase-1", store_dir=store_dir)
+
+    with pytest.raises(InvalidPassphraseError):
+        key_storage.load_or_create_rsa_keypair(
+            "server.rsa", "not-the-passphrase", store_dir=store_dir)
+
+    # the original identity is untouched and still loads with the right passphrase
+    again_private, again_public, created = key_storage.load_or_create_rsa_keypair(
+        "server.rsa", "server-passphrase-1", store_dir=store_dir)
+    assert not created
+    assert (again_private, again_public) == (private, public)

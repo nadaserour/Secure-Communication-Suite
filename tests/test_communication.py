@@ -810,3 +810,78 @@ def test_threaded_client_raises_on_a_garbage_frame():
     stats = client.pipeline_stats()
     assert not stats["writer_alive"] and not stats["reader_alive"]
     assert not stats["encryption_worker_alive"] and not stats["decryption_worker_alive"]
+
+
+# ---------------- the server keeps its RSA identity across restarts ----------------
+def test_server_key_survives_restart_and_the_pin_still_matches(tmp_path):
+    """A server whose key is loaded from the key store keeps its fingerprint.
+
+    This is the regression test for the old defect: the server generated a fresh
+    RSA keypair on every start, so a client that had pinned the key reported
+    'key changed' after every restart.
+    """
+    from src.communication.secure_channel import fingerprint
+
+    store_dir = str(tmp_path / "keys")
+    pin = str(tmp_path / "pin.pem")
+    passphrase = "server-passphrase-1"
+    sessions = SessionManager()
+    auth = UserAuth(sessions)          # shared, so the account survives too
+
+    def start():
+        private_pem, public_pem, _created = key_storage.load_or_create_rsa_keypair(
+            "server.rsa", passphrase, store_dir=store_dir, owner="server")
+        server = SecureServer(auth, sessions,
+                              private_pem=private_pem, public_pem=public_pem).start()
+        return server, public_pem
+
+    server1, public1 = start()
+    host1, port1 = server1.address
+    client1 = SecureClient(host1, port1, pin_path=pin)
+    first_fingerprint = client1.connect()
+    assert client1.register("alice", "Passw0rd123")["ok"]
+    assert client1.login("alice", "Passw0rd123")["ok"]
+    client1.close()
+    server1.stop()
+
+    server2, public2 = start()
+    try:
+        assert public2 == public1
+        assert fingerprint(public2) == first_fingerprint
+        host2, port2 = server2.address
+        client2 = SecureClient(host2, port2, pin_path=pin)   # same pin file as before
+        assert client2.connect() == first_fingerprint        # accepted: same key
+        assert client2.login("alice", "Passw0rd123")["ok"]
+        assert client2.echo("after restart")["ok"]
+        client2.close()
+    finally:
+        server2.stop()
+
+
+def test_a_fresh_server_key_is_still_rejected_by_the_pin(tmp_path):
+    """Negative control: without persistence the key really does change, and the pin fires.
+
+    Proves the test above is not vacuous - a restarted ephemeral server presents a
+    different key and the pinned client refuses it.
+    """
+    pin = str(tmp_path / "pin.pem")
+
+    def ephemeral_server():
+        sessions = SessionManager()
+        auth = UserAuth(sessions)
+        return SecureServer(auth, sessions).start()      # fresh keypair every time
+
+    first = ephemeral_server()
+    host1, port1 = first.address
+    client1 = SecureClient(host1, port1, pin_path=pin)
+    client1.connect()
+    client1.close()
+    first.stop()
+
+    second = ephemeral_server()
+    try:
+        host2, port2 = second.address
+        with pytest.raises(ChannelError, match="KEY CHANGED"):
+            SecureClient(host2, port2, pin_path=pin).connect()
+    finally:
+        second.stop()

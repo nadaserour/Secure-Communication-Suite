@@ -20,14 +20,51 @@ from src.communication.message_handler import MessageError, build_message, open_
 from src.communication.pipeline_client import ThreadedSecureClient
 from src.communication.secure_channel import ChannelError, SecureClient, SecureServer, fingerprint
 from src.cryptography import asymmetric
+from src.key_management import key_storage
 from src.utils.serialization import b64d, b64e, loads, dumps
+
+
+def _persistent_server_keypair():
+    """Load the server's RSA identity from the encrypted key store, creating it once.
+
+    The passphrase comes from SCS_KEY_STORE_PASSPHRASE if set, else a hidden
+    prompt. Returns (private_pem, public_pem, created), or None if no passphrase
+    was given. A wrong passphrase raises InvalidPassphraseError: the server must
+    refuse to start rather than silently minting a new identity.
+    """
+    passphrase = os.environ.get("SCS_KEY_STORE_PASSPHRASE") or getpass.getpass(
+        "Key-store passphrase (first run creates the server key): ")
+    if not passphrase:
+        print("No passphrase given; not starting. Use --ephemeral for a throwaway key.")
+        return None
+    return key_storage.load_or_create_rsa_keypair(
+        "server.rsa", passphrase, store_dir=settings.KEY_STORE_DIR, owner="server")
 
 
 def run_server(args):
     os.makedirs(settings.DATA_DIR, exist_ok=True)
     sessions = SessionManager()
     auth = UserAuth(sessions, store_path=settings.USER_DB_FILE)
-    server = SecureServer(auth, sessions, host=args.host, port=args.port)
+    if args.ephemeral:
+        server = SecureServer(auth, sessions, host=args.host, port=args.port)
+        print("Ephemeral server key: generated fresh, NOT persisted (clients will")
+        print("report 'key changed' after a restart unless they delete the pin).")
+    else:
+        try:
+            keypair = _persistent_server_keypair()
+        except key_storage.InvalidPassphraseError:
+            print("Wrong key-store passphrase; refusing to start with a new key.")
+            print("Set SCS_KEY_STORE_PASSPHRASE, or delete the key store to re-key.")
+            return
+        if keypair is None:
+            return
+        private_pem, public_pem, created = keypair
+        server = SecureServer(auth, sessions, host=args.host, port=args.port,
+                              private_pem=private_pem, public_pem=public_pem)
+        if created:
+            print(f"Server RSA key created and stored encrypted ({settings.KEY_STORE_DIR}).")
+        else:
+            print(f"Server RSA key loaded from the encrypted store ({settings.KEY_STORE_DIR}).")
     print(f"Secure server on {server.address[0]}:{server.address[1]}")
     print(f"Server key fingerprint (SHA-256): {fingerprint(server.public_pem)}")
     try:
@@ -179,6 +216,9 @@ def main():
     p.add_argument("mode", choices=["demo", "server", "client", "threaded"])
     p.add_argument("--host", default=settings.DEFAULT_HOST)
     p.add_argument("--port", type=int, default=settings.DEFAULT_PORT)
+    p.add_argument("--ephemeral", action="store_true",
+                   help="server only: generate a throwaway RSA key instead of loading "
+                        "the persisted one from the encrypted key store")
     args = p.parse_args()
     {"demo": run_demo, "server": run_server, "client": run_client,
      "threaded": run_threaded_client}[args.mode](args)
