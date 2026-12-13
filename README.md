@@ -9,14 +9,15 @@ A Python suite that secures communication with AES, RSA, SHA-256, password-based
 | Message format (hybrid encryption), login, sessions | Member 4 | Done |
 | Secure TCP service, `main.py`, validators, serialization, settings | Member 4 | Done |
 | Interface contract (`INTERFACES.md`) | Member 4 | Done |
-| AES module, key generation | Member 1 | Implemented to `INTERFACES.md` — **awaiting owner review** |
-| RSA, signing, key wrapping | Member 2 | Implemented to `INTERFACES.md` — **awaiting owner review** |
-| SHA-256, password hashing | Member 3 | Implemented to `INTERFACES.md` — **awaiting owner review** |
+| AES module, key generation | Member 1 | Done |
+| RSA, signing, key wrapping | Member 2 | Done |
+| SHA-256, password hashing | Member 3 | Done |
 | Key storage, threaded workers | Member 5 | Done, 93 tests |
 
-**213 tests pass, with no skips.**
+**228 tests pass, with no skips.**
 
-The six modules owned by Members 1 to 3 were written to the signatures in `INTERFACES.md` so the suite could be integrated and demonstrated end to end. They are provisional: their owners should review them and replace them with their own implementations.
+Every module is implemented by its owner against the signatures in
+`INTERFACES.md`, and all four branches are merged into `main`.
 
 ## Quick start
 
@@ -55,7 +56,7 @@ tests/                          test_symmetric, test_asymmetric, test_hashing,
                                 test_key_management, test_authentication,
                                 test_communication
 INTERFACES.md                   function signatures every member codes against
-docs/                           design documents and report sections (local only)
+docs/                           design documents, report and slides
 ```
 
 ## Known limits
@@ -66,3 +67,4 @@ docs/                           design documents and report sections (local only
 - Users are stored in `data/users.json` (hashes only), with no external database.
 - The key store is tested against a local filesystem; atomic replacement via `os.replace` is POSIX behaviour, and the `0600` mode bits have no meaning on Windows.
 - Throughput figures in the report are single-machine and use an in-process load, not real socket I/O.
+- `generate_aes_key` takes its size as the keyword `key_size`, while `INTERFACES.md` specifies `size`. Every current caller passes it positionally, so nothing breaks, but `generate_aes_key(size=32)` raises `TypeError`.
