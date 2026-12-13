@@ -12,9 +12,9 @@ A Python suite that secures communication with AES, RSA, SHA-256, password-based
 | AES module, key generation | Member 1 | Done |
 | RSA, signing, key wrapping | Member 2 | Done |
 | SHA-256, password hashing | Member 3 | Done |
-| Key storage, threaded workers | Member 5 | Done, 101 tests |
+| Key storage, threaded workers | Member 5 | Done, 102 tests |
 
-**236 tests pass, with no skips.**
+**237 tests pass, with no skips.**
 
 Every module is implemented by its owner against the signatures in
 `INTERFACES.md`, and all four branches are merged into `main`.
@@ -58,7 +58,7 @@ pip install -r requirements.txt
 python demo_member5.py                # ~7 300 msg/s instead of ~2 600
 ```
 
-Verified on 3.14.6+freethreaded: all 236 tests pass under `-W error`, and both
+Verified on 3.14.6+freethreaded: all 237 tests pass under `-W error`, and both
 demos work. See `docs/report-member5.md` §4.2 for the measurements.
 
 ## How it works
@@ -88,7 +88,7 @@ tests/                          test_symmetric, test_asymmetric, test_hashing,
                                 test_key_management, test_authentication,
                                 test_communication
 INTERFACES.md                   function signatures every member codes against
-report/                         Member 5 report section (LaTeX source -> Word)
+report/                         final report: report.tex (all five chapters) -> report.docx
 docs/                           design documents, report drafts and slides
 ```
 

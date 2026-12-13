@@ -10,6 +10,8 @@
 > Research Objectives, Research Methodology, Results and Analysis, Conclusions.
 > Every figure quoted here was measured on the development machine and can be
 > reproduced with `python demo_member5.py`.
+>
+> LaTeX build: `report/report.tex`, Chapter 5 (Member 5 content is unchanged there).
 
 ---
 
@@ -340,7 +342,7 @@ than around the functions:
 | O4 — lifecycle enforcement | Rotation, revocation, expiry, deletion and their refusal paths, each with the negative case as well as the positive one |
 | O5 — explainability | The implementation is checked against the design documents, which record the reason for every mechanism and every deviation |
 
-The suite totals **236 tests, all passing, with no skips**.
+The suite totals **237 tests, all passing, with no skips**.
 
 ---
 
@@ -445,7 +447,7 @@ The result is unambiguous:
   encryption and decryption genuinely overlap. Throughput is **2.8×** the
   GIL-enabled 3.14 figure and **2.2×** the 3.12 figure, with the total ordering
   guarantee completely unchanged.
-- The 236-test suite passes on the free-threaded build under `-W error`, and
+- The 237-test suite passes on the free-threaded build under `-W error`, and
   both demonstration programs run on it.
 
 This changes what the ceiling means. It is a property of the design **and** of
@@ -607,7 +609,7 @@ Four limitations should be stated rather than discovered by an examiner.
    7 325 msg/s figure was obtained on a `+freethreaded` build, which is not what
    a normal install provides. It is reported as a measured finding, not as a
    configuration this project requires, and the shipped default remains the
-   GIL-enabled build. The 236-test suite passes on both, so neither number is
+   GIL-enabled build. The 237-test suite passes on both, so neither number is
    contingent on a build the code does not work on.
 
 ---

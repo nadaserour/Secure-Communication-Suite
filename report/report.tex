@@ -1,27 +1,19 @@
-% Member 5 report section -- Secure Communication Suite (CSE461)
+% Secure Communication Suite -- Final Report (CSE461)
 % ===========================================================================
-% Word:    member5.docx (see below) is the deliverable. A PDF can be built
-%          optionally with: pdflatex member5.tex  (run three times in total
-%          for the table of contents) -> member5.pdf (gitignored)
-% Word:    member5.docx is derived with pandoc from the markdown twin
-%          (docs/report-member5.md) with the mermaid diagrams swapped for
-%          PNG renders, because Word cannot display PDF figures and pandoc
-%          would otherwise embed the PDFs verbatim:
-%            mmdc -p puppeteer.json -i diag.mmd -o figs/diag.png -s 2
-%            pandoc member5-docx.md -o member5.docx
-%          (pandoc/mmdc are build tools only; not needed to read the PDF)
+% Build:   pdflatex report.tex   (run three times in total)
+% Output:  report.pdf (gitignored - a local byproduct, not a deliverable)
+% Word:    report.docx is derived with pandoc from a PNG-figure variant of
+%          this file, because Word cannot display PDF figures:
+%            sed 's/\.pdf}/.png}/' report.tex > report-docx.tex
+%            pandoc report-docx.tex -o report.docx
+%          (pandoc / mermaid-cli are build tools only)
 %
-% This file is one chapter of the team report. To merge it into the full
-% report, lift everything between \chapter{...} and \end{document} into the
-% team document (each member contributes one chapter in the same way).
-% Headings are deliberately unnumbered (\setcounter{secnumdepth}{0}): the
-% section titles carry their own numbers ("4.2 ..."), which keeps the
-% in-text cross-references ("see section 4.2") correct both standalone and
-% after merging, regardless of chapter position.
-%
-% Drafting source: docs/report-member5.md (kept in sync by hand at build time).
-% Figures: figs/architecture.pdf, figs/lifecycle.pdf (rendered from the
-%          mermaid sources in the markdown with mermaid-cli).
+% One chapter per member. Headings are deliberately unnumbered
+% (\setcounter{secnumdepth}{0}): titles carry their own numbers
+% ("4.2 ..."), which keeps in-text cross-references correct regardless of
+% chapter position. References are a single combined list at the end;
+% numbering [1]-[9] is Member 5's original list, [10]-[13] were added for
+% Chapters 2-4.
 % ===========================================================================
 \documentclass[11pt]{report}
 
@@ -32,15 +24,12 @@
 \usepackage{graphicx}
 \usepackage{longtable}
 \usepackage{array}
-\usepackage{calc} % pandoc longtable widths use \real{}
-\newcounter{none} % pandoc's \LTcaptype{none} caption suppression
 \usepackage{amsmath}
 \usepackage{amssymb}
 \usepackage{fancyhdr}
 
 % Pandoc emits booktabs rules; the booktabs package is not installed on this
-% machine, so the three rules are provided as plain horizontal lines. The
-% tables remain fully functional longtables.
+% machine, so the three rules are provided as plain horizontal lines.
 \newcommand{\toprule}{\hline}
 \newcommand{\midrule}{\hline}
 \newcommand{\bottomrule}{\hline}
@@ -49,22 +38,23 @@
 % Pandoc's tight-list helper (itemize/enumerate tightening).
 \providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
 
+\usepackage{calc} % pandoc longtable widths use \real{}
+\newcounter{none} % pandoc's \LTcaptype{none} caption suppression
+\emergencystretch=3em % absorb unbreakable identifiers without ugly spacing
+
 \usepackage[hidelinks]{hyperref}
 \hypersetup{
-  pdftitle={Secure Communication Suite -- Member 5: Concurrent Communication and Secure Key Storage},
-  pdfauthor={Member 5},
-  pdfsubject={CSE461 Secure Communication Suite final report (Member 5 section)}
+  pdftitle={Secure Communication Suite -- Final Report (CSE461)},
+  pdfauthor={Members 1-5},
+  pdfsubject={CSE461 Secure Communication Suite final report}
 }
 
-% Unnumbered headings: manual numbers in titles are the numbering.
-\emergencystretch=2em % absorb unbreakable identifiers without ugly spacing
 \setcounter{secnumdepth}{0}
 \setcounter{tocdepth}{2}
 
-% Running header + page numbers, including on chapter-opening pages.
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\small Member 5 --- Concurrent Communication \& Secure Key Storage}
+\fancyhead[L]{\small Secure Communication Suite --- Final Report}
 \fancyfoot[C]{\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \fancypagestyle{plain}{%
@@ -75,7 +65,539 @@
 
 \begin{document}
 
+\begin{titlepage}
+\centering
+\vspace*{3cm}
+{\Huge\bfseries Secure Communication Suite\par}
+\vspace{0.6cm}
+{\Large A Cryptography Application in Python\par}
+\vspace{2.2cm}
+{\large Final Report --- CSE461\par}
+\vspace{0.4cm}
+{\large December 2026\par}
+\vfill
+{\large
+Member 1 --- Symmetric Encryption \& Key Generation\par
+Member 2 --- RSA \& Key Exchange\par
+Member 3 --- Hashing \& Credential Security\par
+Member 4 --- Cryptographic Integration \& Authentication\par
+Member 5 --- Concurrent Communication \& Secure Key Storage\par
+}
+\vspace{1.5cm}
+\end{titlepage}
+
 \tableofcontents
+
+\chapter{Member 1 --- Symmetric Encryption \& Key Generation}
+
+\textbf{Module:} Symmetric encryption and key generation\\
+\textbf{Files:} \texttt{src/cryptography/symmetric.py},
+\texttt{src/key\_management/key\_generator.py}\\
+\textbf{Tests:} \texttt{tests/test\_symmetric.py},
+\texttt{tests/test\_key\_management.py} (key-generation section)
+
+\section{1. Research objectives}
+
+Symmetric encryption is the workhorse of the suite: every connection, envelope
+and stored key blob ultimately rests on it. This module owns the AES-EAX
+primitive and the generation of the keys fed to it.
+
+\begin{center}
+\begin{tabular}{@{}p{1.0cm}p{5.9cm}p{7.6cm}@{}}
+\hline
+\# & Objective & Why it matters \\
+\hline
+O1 & Authenticated encryption of arbitrary bytes, with ciphertext integrity verified on decryption & Confidentiality without integrity would let an attacker flip bits undetected \\
+O2 & A fresh nonce and a fresh cipher object for every message & Nonce reuse under one key destroys confidentiality and enables tag forgery (Chapter 5, \S4.2); an EAX object can encrypt only once \\
+O3 & Optional associated data: authenticated, never encrypted & Header binding is how the envelope format protects its metadata (Chapter 4) \\
+O4 & Secure random key generation at AES-128/192/256, with lifecycle metadata & Weak or predictable keys would undermine every module above this one \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{2. Background}
+
+The module implements **EAX** [1], Bellare, Rogaway and Wagner's
+single-pass authenticated-encryption mode, in which one AES call produces both
+ciphertext and a 16-byte authentication tag covering the ciphertext and any
+associated data. EAX was chosen over encrypt-then-MAC compositions because it
+needs no separate MAC key schedule and its tag-malleability resistance is
+proved; it is also the mode the course skeleton demonstrates, and its
+associated-data input is load-bearing for two other modules (the envelope
+header binding in Chapter 4 and the key-store metadata binding in Chapter 5).
+The alternative standardised mode, GCM (NIST SP 800-38E) [7], offers similar
+properties; EAX was retained for continuity with the skeleton and because its
+nonce handling is more forgiving of variable-length nonces.
+
+Two properties of EAX drive the implementation. First, the nonce must never
+repeat under the same key: EAX is counter-mode based, so a repeated nonce
+leaks the XOR of the plaintexts and permits tag forgery. Second, a cipher
+object is single-use. Both are enforced structurally rather than by
+convention (Section 3).
+
+\section{3. Methodology}
+
+\subsection{3.1 The AES-EAX interface}
+
+The public surface is deliberately small:
+
+\begin{verbatim}
+encrypt(key, plaintext, associated_data=None) -> (nonce, ciphertext, tag)
+decrypt(key, nonce, ciphertext, tag, associated_data=None) -> plaintext
+\end{verbatim}
+
+Every call validates its inputs before touching the cipher: the key must be
+16, 24 or 32 bytes; plaintext, ciphertext, nonce, tag and associated data
+must be bytes-like; on decryption the nonce must be at least 8 bytes and the
+tag exactly 16. A fresh cipher is then constructed inside the call with a
+fresh 16-byte nonce drawn per message, associated data is absorbed with
+\texttt{cipher.update}, and \texttt{encrypt\_and\_digest} /
+\texttt{decrypt\_and\_verify} do the work. There is no path through the
+module that reuses a cipher object or a nonce, which is objective O2 met by
+construction rather than by discipline.
+
+Failures are reported through a small exception hierarchy rooted at
+\texttt{SymmetricError}: \texttt{InvalidKeyError} for key problems,
+\texttt{InvalidInputError} for malformed inputs, and \texttt{DecryptionError}
+when tag verification fails. One integration lesson is recorded here because
+it cost real debugging time: the hierarchy originally derived from
+\texttt{Exception}, but the agreed contract (INTERFACES.md) specifies that
+\texttt{decrypt} raises \texttt{ValueError} on tag failure, and Member 4's
+\texttt{open\_message} catches \texttt{ValueError}. The mismatch let every
+tampered frame escape the handler uncaught and killed connection threads.
+Deriving \texttt{SymmetricError} from \texttt{ValueError} restored the
+contract and fixed all call sites at once; that change is a separate commit
+so it can be reviewed independently.
+
+Two conveniences sit on top of the core pair: a single-blob serialisation
+(\texttt{pack} / \texttt{unpack}, layout
+\texttt{nonce || tag || ciphertext}) with \texttt{encrypt\_to\_bytes} /
+\texttt{decrypt\_from\_bytes}, and UTF-8 text wrappers
+(\texttt{encrypt\_text} / \texttt{decrypt\_text}).
+
+\subsection{3.2 Key generation}
+
+Keys are drawn from the operating-system CSPRNG
+(\texttt{Crypto.Random.get\_random\_bytes}); no home-grown randomness exists
+anywhere in the project. \texttt{generate\_aes\_key(size)} accepts 16, 24 or
+32 bytes (default 32, AES-256) and rejects anything else, including
+non-integers, with \texttt{KeyGenerationError} (a \texttt{ValueError}).
+
+Around the raw bytes, Member 1 provides lifecycle metadata:
+\texttt{generate\_key\_record} attaches a 128-bit random hex key id,
+creation and expiry timestamps (default lifetime 30 days) and a status
+(active / rotated / revoked / expired); \texttt{generate\_session\_key}
+produces the short-lived variant (one hour). The key bytes themselves are
+excluded from the dataclass \texttt{repr} so they cannot leak into logs, and
+\texttt{to\_metadata()} returns only the non-secret fields. Nonces and salts
+have generation helpers with minimum-length guards (nonce $\geq$ 8 bytes,
+salt $\geq$ 16 bytes). Enforcement of the lifecycle itself --- rotation,
+revocation, expiry checks --- lives in Member 5's key store (Chapter 5);
+this module supplies the generation and the metadata model it builds on.
+
+A contract detail worth recording: INTERFACES.md specifies
+\texttt{generate\_aes\_key(size=...)}, but the parameter was originally named
+\texttt{key\_size}, so the contracted keyword raised \texttt{TypeError}.
+Every caller happened to pass positionally, so nothing broke --- and nobody
+noticed. The parameter (and its siblings in \texttt{generate\_key\_record}
+and \texttt{generate\_session\_key}, for internal consistency) is now named
+\texttt{size}, pinned by a regression test using the contracted keyword.
+
+\section{4. Results}
+
+Verification is by test, organised as unit tests here plus the integration
+coverage that exercises this module on every message the system sends:
+
+\begin{center}
+\begin{tabular}{@{}p{4.2cm}p{10.3cm}@{}}
+\hline
+Evidence & Detail \\
+\hline
+\texttt{test\_symmetric.py} (7 tests) & Round trips at all three key sizes, Unicode text round trip, blob pack/unpack, wrong key and truncated blob rejection, session-key and record expiry behaviour \\
+\texttt{test\_key\_management.py} (key-generation section) & Sizes 16/24/32, AES-256 default, 50 generated keys all distinct, bad sizes and non-integers rejected, contracted \texttt{size=} keyword \\
+Integration (Chapter 4 tests) & Every envelope, channel frame and key-store blob passes through this module; flipped-bit and wrong-key cases are rejected there \\
+\hline
+\end{tabular}
+\end{center}
+
+Measured single-threaded throughput on the development machine (Python
+3.14, pycryptodome 4.7.0, 15-byte payloads): **4 969 encrypt+decrypt
+operations per second**. That figure is dominated by pycryptodome's
+ctypes-to-OpenSSL bridge rather than by AES itself --- roughly 80\% of an
+EAX operation's time is bridge overhead, as analysed in Chapter 5 (\S4.2.3)
+--- and it is identical for every consumer of this module.
+
+\section{5. Conclusions}
+
+Objectives O1--O4 are met. The module's contribution to the suite is less
+its lines of code than its discipline: a fresh cipher and nonce per message
+by construction, strict input validation, and an error hierarchy that every
+caller can rely on. The two defects found during integration --- the
+exception-base mismatch and the keyword-name mismatch --- are instructive:
+both were invisible to this module's own tests and both were caught only
+because the interface contract existed in writing and other members coded
+against it. The remaining limitation is inherited rather than chosen:
+throughput is bounded by the library binding (Chapter 5, \S4.2.3), which the
+course requirements fix.
+
+\chapter{Member 2 --- RSA \& Key Exchange}
+
+\textbf{Module:} Asymmetric encryption, signatures and AES key wrapping\\
+\textbf{Files:} \texttt{src/cryptography/asymmetric.py},
+\texttt{src/key\_management/key\_exchange.py}\\
+\textbf{Tests:} \texttt{tests/test\_asymmetric.py},
+\texttt{tests/test\_communication.py} (channel and envelope tests)
+
+\section{1. Research objectives}
+
+RSA carries the two things symmetric encryption cannot: key distribution
+between parties who have never met, and signatures that bind a message to a
+sender. This module provides both, plus the wrapping of AES session keys.
+
+\begin{center}
+\begin{tabular}{@{}p{1.0cm}p{5.9cm}p{7.6cm}@{}}
+\hline
+\# & Objective & Why it matters \\
+\hline
+O1 & RSA keypair generation in PEM form (2048-bit by default) & Every identity in the suite --- server, users, stored keys --- starts here \\
+O2 & Wrap and unwrap AES session keys with RSA-OAEP/SHA-256 & This is how a fresh session key reaches the server without ever crossing the wire in the clear \\
+O3 & Sign and verify with RSA-PSS/SHA-256 & Server replies must be attributable; forged-sender tests depend on it \\
+O4 & Failure semantics that leak nothing: verification never raises, unwrapping fails as one generic error & Distinguishable errors are an oracle for an attacker probing the padding \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{2. Background}
+
+**RSA-OAEP** [10], Bellare and Rogaway's optimal asymmetric encryption
+padding, gives IND-CCA security in the random-oracle model and is the
+standardised way to encrypt small secrets such as AES keys; it is specified
+in RFC 8017 [11]. **RSA-PSS** [11] is its signature counterpart: probabilistic
+signing with a mask generation function, also from RFC 8017, with a security
+reduction to the RSA problem even without random oracles. Both schemes are
+used here with SHA-256 throughout: OAEP with \texttt{hashAlgo=SHA256} (whose
+MGF1 mask likewise uses SHA-256), and PSS with SHA-256 as the message hash ---
+which, in pycryptodome, also makes MGF1 and the salt length (equal to the
+digest length, 32 bytes) follow the message hash when no mask function is
+supplied. That default was verified against the installed library sources
+rather than assumed.
+
+\section{3. Methodology}
+
+The module is two thin, careful wrappers over pycryptodome. Thinness is the
+point: the cryptography is standard and battle-tested in the library, and
+this module's job is API shape and failure behaviour.
+
+\textbf{Keypairs} are generated with \texttt{RSA.generate(bits)} (default
+2048, set centrally in \texttt{config/settings.py}) and exported as PEM
+bytes, the representation every consumer in the suite speaks.
+
+\textbf{Wrapping} validates the AES key (bytes of length 16, 24 or 32)
+before touching RSA, then encrypts with OAEP/SHA-256. \textbf{Unwrapping}
+collapses every failure --- malformed PEM, wrong padding, wrong key, bad
+length --- into a single \texttt{ValueError("Could not unwrap AES key")},
+raised \texttt{from None} so no chained exception leaks which step failed.
+That uniformity is deliberate (objective O4): padding errors that can be
+distinguished are the classical foothold for Bleichenbacher-style attacks,
+and a caller should learn only ``unwrap failed'', never why.
+
+\textbf{Signing} is PSS over SHA-256. \textbf{Verification} is the mirror
+image with the opposite philosophy: it returns \texttt{False} for every
+failure --- bad signature, malformed key, wrong types --- and never raises,
+because ``signature invalid'' is a routine outcome on an adversarial network,
+not an exceptional one. Callers can therefore write \texttt{if not verify(...)}
+without a try block, which is exactly how Chapter 4 consumes it.
+
+\section{4. Results}
+
+Measured on the development machine (Python 3.14, pycryptodome 4.7.0,
+2048-bit keys), median of 20 runs unless stated:
+
+\begin{center}
+\begin{tabular}{@{}p{6.0cm}p{4.1cm}p{4.5cm}@{}}
+\hline
+Operation & Cost & Rate \\
+\hline
+Keypair generation & $\approx$229 ms (mean of 5) & --- \\
+PSS sign (private-key operation) & 13.1 ms & 76/s \\
+PSS verify (public-key operation) & 0.19 ms & 5 316/s \\
+OAEP wrap (public-key operation) & 0.20 ms & 4 987/s \\
+OAEP unwrap (private-key operation) & 13.2 ms & 76/s \\
+\hline
+\end{tabular}
+\end{center}
+
+The 65-fold asymmetry between public- and private-key operations is the
+single most consequential number in this chapter: it is why the server ---
+which signs every reply --- dominates the channel's round-trip latency
+($\approx$15 ms observed end to end in Chapter 5's threaded-client test),
+while the client's per-message costs are negligible by comparison.
+
+Verification evidence needs an honest note. This module's own test file,
+\texttt{test\_asymmetric.py}, is small (3 tests: keypair shapes and a
+sign/verify round trip). The substantive coverage is integration-level and
+considerable: every channel test unwraps a session key during the handshake
+and verifies a server signature on every reply; the envelope tests include
+forgery rejection (a message signed by the wrong key is refused). A defect
+here cannot pass silently --- it would break every connection test in the
+suite. Weakening that sentence: the thin unit file is a presentation risk
+worth one slide acknowledging, with the integration evidence as the answer.
+
+\section{5. Conclusions}
+
+Objectives O1--O4 are met. The design lesson of this module is that for
+asymmetric primitives the API's failure semantics matter as much as the
+algorithms: verification must be boring (always a boolean), unwrapping must
+be uninformative (one error for every cause), and wrapping must validate
+loudly before the expensive operation. Known limits, stated plainly: the
+\texttt{bits} parameter is unvalidated (2048 is enforced by configuration,
+not by this module), and RSA is used only where it belongs --- key transport
+and signatures --- never for bulk data, which is Chapter 1's job.
+
+\chapter{Member 3 --- Hashing \& Credential Security}
+
+\textbf{Module:} SHA-256 integrity and password hashing\\
+\textbf{Files:} \texttt{src/cryptography/hashing.py},
+\texttt{src/authentication/password\_manager.py}\\
+\textbf{Tests:} \texttt{tests/test\_hashing.py},
+\texttt{tests/test\_authentication.py} (password sections)
+
+\section{1. Research objectives}
+
+Hashing serves two opposite purposes in this suite, and confusing them is
+the classic error. For messages we want speed and tamper-evidence inside an
+authenticated channel; for passwords we want deliberate slowness and salt.
+
+\begin{center}
+\begin{tabular}{@{}p{1.0cm}p{5.9cm}p{7.6cm}@{}}
+\hline
+\# & Objective & Why it matters \\
+\hline
+O1 & SHA-256 digests with constant-time verification & Integrity checks that leak through timing are oracles \\
+O2 & A usage pattern where the digest travels inside the AEAD ciphertext & A bare digest protects nothing against an attacker who can replace both data and digest \\
+O3 & Salted, deliberately slow password hashing (PBKDF2, 600 000 iterations) & A stolen user database must be expensive to crack, per guess \\
+O4 & Verification that never raises, and records that resist abuse (iteration caps, strict parsing) & Login is the most attacked code path in the system; it must fail closed and boringly \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{2. Background}
+
+SHA-256 is specified in FIPS PUB 180-4 [12]: a 256-bit digest from the
+SHA-2 family, fast in software and hardware-accelerated (SHA-NI) on modern
+CPUs. Speed is precisely why it must never hash passwords: guessing is
+cheap when the hash is.
+
+Password-based key derivation is specified in PKCS \#5 v2.1 (RFC 8018) [2],
+and the OWASP Password Storage Cheat Sheet [4] recommends 600 000 iterations
+of PBKDF2-HMAC-SHA256 for exactly this use. That recommendation is adopted
+verbatim. Two supporting techniques complete the design: per-password random
+salts (defeating precomputation and identical-password correlation), and
+constant-time comparison via \texttt{hmac.compare\_digest} so response
+timing reveals nothing about where a forged value first differs.
+
+\section{3. Methodology}
+
+\textbf{Hashing} (\texttt{hashing.py}) offers two functions.
+\texttt{sha256\_digest} accepts bytes-like input only and raises
+\texttt{TypeError} otherwise --- strictness at enrolment time. \texttt{verify\_digest}
+compares in constant time and returns a boolean. The intended usage (O2) is
+the envelope pattern of Chapter 4: the digest is computed over the plaintext
+and placed \emph{inside} the AEAD ciphertext, so an attacker who flips bits
+must also defeat the EAX tag, and the digest then acts as a second,
+independent integrity check after decryption. Standalone verification exists
+for the session-token hashes of Chapter 4 as well.
+
+\textbf{Password hashing} (\texttt{password\_manager.py}) stores a
+self-describing record \texttt{pbkdf2\_sha256\$\allowbreak iterations\$\allowbreak salt\$\allowbreak key}
+(base64 fields): 600 000 iterations of HMAC-SHA256, a fresh 16-byte salt per
+password from \texttt{secrets}, a 32-byte derived key. Because the iteration
+count travels in the record, it can be raised later without invalidating
+existing accounts. Three robustness decisions deserve emphasis:
+
+\begin{itemize}
+    \item \textbf{Enrolment is strict, verification is lenient.}
+    \texttt{hash\_password} rejects non-strings and empty passwords loudly;
+    \texttt{verify\_password} returns \texttt{False} for every malformed
+    record, wrong type, or bad base64 --- it never raises. Login code
+    (Chapter 4) can therefore treat ``no match'' as the only outcome.
+    \item \textbf{Records are bounds-checked before use.} Algorithm, iteration
+    range ($1$ to $10^{7}$), salt length ($\geq$ 16 bytes) and key length
+    (exactly 32) are all validated before any derivation. The iteration cap
+    matters: without it, a tampered record could set the count to billions
+    and stall every login attempt --- a denial of service stored in the
+    database file itself.
+    \item \textbf{Passwords are NFC-normalised} before encoding, so the same
+    password typed on different systems (different Unicode normalisation)
+    derives the same key instead of mysteriously failing to match.
+\end{itemize}
+
+\section{4. Results}
+
+\begin{center}
+\begin{tabular}{@{}p{4.6cm}p{9.9cm}@{}}
+\hline
+Evidence & Detail \\
+\hline
+\texttt{test\_hashing.py} (45 collected) & Digest sizes, known-answer vectors, bytes-like acceptance, type strictness, verify accept/reject paths --- the largest pure-unit test file after the communication suites \\
+Password tests in \texttt{test\_authentication.py} & Hash/verify round trips, wrong-password rejection, malformed-record handling (tampered fields, bad base64, absurd iteration counts) all return \texttt{False} without raising \\
+End-to-end & Every login in Chapter 4's channel tests exercises this module over a real socket \\
+\hline
+\end{tabular}
+\end{center}
+
+Measured on the development machine (Python 3.14, OpenSSL-backed
+\texttt{hashlib}): SHA-256 of a 1 MiB buffer costs 0.6 ms
+($\approx$1 671 MiB/s). Password hashing and verification each cost
+$\approx$87 ms --- the deliberate PBKDF2 tax, paid once per login attempt.
+That cost is also why Chapter 4 verifies passwords \emph{outside} its lock
+and spends a dummy verification on unknown usernames: at 87 ms apiece,
+locking or shortcutting any of this would either serialise logins or leak
+which usernames exist.
+
+\section{5. Conclusions}
+
+Objectives O1--O4 are met. The module's design philosophy is asymmetry by
+intent: fast where speed is wanted (message integrity), slow where slowness
+is the defence (passwords), strict where inputs are ours (enrolment,
+digests), and forgiving where inputs are an attacker's (verification).
+Known limits: there is no server-side pepper (a database-only leak yields
+exactly the records analysed above, priced by the iteration count --- that
+pricing is the defence); and the iteration count, while stored per record,
+is a single deployment-wide value changed only by editing the constant and
+re-hashing on next login.
+
+\chapter{Member 4 --- Hybrid Message Format, Secure Channel \& Authentication}
+
+\textbf{Module:} Cryptographic integration and authentication\\
+\textbf{Files:} \texttt{src/communication/message\_handler.py},
+\texttt{src/communication/secure\_channel.py},
+\texttt{src/authentication/user\_auth.py},
+\texttt{src/authentication/session\_manager.py},
+\texttt{main.py}\\
+\textbf{Tests:} \texttt{tests/test\_communication.py} (envelope and channel
+sections),\\
+\texttt{tests/test\_authentication.py}
+
+\section{1. Research objectives}
+
+This module composes Chapters 1--3 into a working service: a message format
+an attacker cannot forge, replay or read, a TCP channel that establishes keys
+safely, and an authentication system that does not leak which usernames
+exist.
+
+\begin{center}
+\begin{tabular}{@{}p{1.0cm}p{5.9cm}p{7.6cm}@{}}
+\hline
+\# & Objective & Why it matters \\
+\hline
+O1 & Hybrid envelopes: AES-256-EAX confidentiality, SHA-256 integrity inside the ciphertext, RSA-OAEP key wrapping, optional RSA-PSS signature & Each primitive covers the others' weaknesses; no single failure is silent \\
+O2 & Header binding and replay defence: version/sender/counter/timestamp as associated data, strict per-direction counters, freshness window & Replayed or edited frames must fail authentication everywhere \\
+O3 & A TCP service with key pinning, session-key establishment, and encrypted credentials & Passwords must never cross the network protected by anything less than the session key \\
+O4 & Authentication without oracles: identical errors, dummy-hash timing equalisation, lockout, hashed session tokens & Username enumeration and online guessing are the realistic attacks \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{2. Background}
+
+The envelope is the classical **hybrid encryption** (key-encapsulation /
+data-encapsulation) paradigm [13]: a fresh symmetric key encrypts the data,
+asymmetric cryptography transports only that small key. RSA-OAEP [10] and
+RSA-PSS [11] instantiate the asymmetric half. Trust on first use (TOFU) ---
+pinning the server's public key on first connection and comparing thereafter
+--- is the pragmatic alternative to a PKI available in a course project; its
+trust assumption is stated openly in Section 5 rather than disguised.
+
+\section{3. Methodology}
+
+\subsection{3.1 The envelope format}
+
+Each message is a JSON object (binary fields base64) carrying version,
+sender, counter, timestamp, wrapped key, nonce, tag, ciphertext and
+signature. The encrypted payload is \texttt{SHA-256(plaintext) || plaintext}
+--- the digest travels \emph{inside} the ciphertext (Chapter 3, objective
+O2), leaking nothing and failing closed twice over. The EAX associated data
+is the canonical JSON of \texttt{\{v, sender, counter, ts\}}, so editing any
+header field breaks the tag. The optional signature is RSA-PSS over
+length-prefixed \texttt{aad, wrapped\_key, nonce, tag, ciphertext}; length
+prefixing prevents field-boundary shifting between the signed and parsed
+forms.
+
+Two modes share the format: \emph{hybrid} (fresh AES key per message,
+wrapped for the recipient) for one-off messages, and \emph{session} (a
+pre-agreed key, empty wrapped-key field) for channel traffic.
+\texttt{open\_message} validates in a fixed order --- parse, sender, freshness
+(within 300 s), exact counter, signature, decryption, digest --- and raises
+one generic \texttt{MessageError} for every failure. No error oracle exists
+to tell an attacker \emph{which} check failed; Chapter 5's integration work
+found and fixed one escape from that rule (Chapter 1, Section 3.1).
+
+\subsection{3.2 The secure channel}
+
+The handshake is three pinned steps: \texttt{hello} / \texttt{server\_hello}
+(exchanging the server's RSA public key, pinned on first use and compared on
+later connections --- a changed key aborts with an explicit
+man-in-the-middle warning), then \texttt{key\_exchange} carrying the client's
+fresh AES session key wrapped with OAEP. Every subsequent frame is a
+session-mode envelope: strict counters per direction on both peers, server
+replies signed, requests limited to register, login, whoami, echo and logout.
+Anything that fails verification closes the connection silently --- nothing
+is echoed back, by design. The server's RSA identity is loaded from Member
+5's encrypted store at startup (Chapter 5, Section 3.1), so the pinned
+fingerprint survives restarts; \texttt{--ephemeral} restores per-start keys
+for throwaway runs.
+
+\subsection{3.3 Authentication and sessions}
+
+Registration validates username and password, hashes with Chapter 3's
+PBKDF2, and persists only hashes to \texttt{data/users.json}, written
+atomically (temporary file plus \texttt{os.replace}). Login is engineered
+against enumeration three ways: unknown users are verified against a dummy
+hash so they cost the same $\approx$87 ms as a wrong password; the error
+string is identical either way; and five failures lock the account for 60 s.
+Verification runs outside the lock (it is slow by design), and the
+failure-tracking map is pruned to stay bounded (10 000 entries cap).
+
+Sessions use 256-bit random tokens (\texttt{secrets.token\_urlsafe(32)}); only
+their SHA-256 hashes are stored, so a leaked session table cannot be
+replayed. Sessions expire after 900 s idle or 3 600 s absolute lifetime,
+whichever comes first, with the idle timer refreshed on validation. Logout
+invalidates immediately --- a reused token on a new connection is rejected,
+as the demo shows.
+
+\section{4. Results}
+
+\begin{center}
+\begin{tabular}{@{}p{4.6cm}p{9.9cm}@{}}
+\hline
+Evidence & Detail \\
+\hline
+Envelope tests (Chapter 1--3 composition) & Hybrid and session round trips; plaintext never visible on the wire; flipped ciphertext/tag/nonce bits, wrong keys and edited headers all rejected; signatures required when a sender key is given (no downgrade) \\
+Channel tests over real sockets & Full register/login/whoami/echo/logout flow; bad-credential and lockout behaviour over the wire; tampered and replayed frames drop the connection; oversized frames rejected; two simultaneous clients isolated \\
+\texttt{test\_authentication.py} (47 tests) & Registration rules, lockout expiry, dummy-hash path, session expiry/idle/absolute lifetimes, token invalidation \\
+\multicolumn{2}{@{}p{14.9cm}@{}}{Live demonstration (\texttt{main.py demo}): flipped-bit, stale-replay and forgery frames each rejected with a generic reason; login, echo with SHA-256 receipt, logout and token-reuse rejection all shown over the encrypted channel.} \\
+\hline
+\end{tabular}
+\end{center}
+
+End-to-end round trips measure $\approx$15 ms locally, dominated by the
+server's per-reply RSA-PSS signature ($\approx$13 ms, Chapter 2) --- the
+channel's latency budget is spent on authenticity, which is the correct
+trade for replies that clients verify.
+
+\section{5. Conclusions}
+
+Objectives O1--O4 are met. The module's unifying principle is that failures
+are indistinguishable: one error type for envelopes, one message for bad
+credentials, silence for bad frames, and a lockout that prices online
+guessing in minutes. Limits, stated plainly: first connection trusts the
+server key (TOFU --- the fingerprint is printed for manual checking);
+client messages are authenticated by the session key but not individually
+signed (server replies are); users live in a JSON file rather than a
+database, appropriate at this scale; and strict counters mean any desync
+closes the connection, which is the intended fail-closed behaviour rather
+than a bug to be smoothed over.
 
 \chapter{Member 5 --- Concurrent Communication \& Secure Key
 Storage}\label{member-5-concurrent-communication-secure-key-storage}
@@ -566,7 +1088,7 @@ deviation \\
 \end{longtable}
 }
 
-The suite totals \textbf{236 tests, all passing, with no skips}.
+The suite totals \textbf{237 tests, all passing, with no skips}.
 
 \begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
 
@@ -756,7 +1278,7 @@ The result is unambiguous:
   \textbf{2.8×} the GIL-enabled 3.14 figure and \textbf{2.2×} the 3.12
   figure, with the total ordering guarantee completely unchanged.
 \item
-  The 236-test suite passes on the free-threaded build under
+  The 237-test suite passes on the free-threaded build under
   \texttt{-W\ error}, and both demonstration programs run on it.
 \end{itemize}
 
@@ -1037,7 +1559,7 @@ Four limitations should be stated rather than discovered by an examiner.
   \texttt{+freethreaded} build, which is not what a normal install
   provides. It is reported as a measured finding, not as a configuration
   this project requires, and the shipped default remains the GIL-enabled
-  build. The 236-test suite passes on both, so neither number is
+  build. The 237-test suite passes on both, so neither number is
   contingent on a build the code does not work on.
 \end{enumerate}
 
@@ -1136,41 +1658,52 @@ though the ordering argument still holds (§4.2.2) \\
 
 \begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
 
-\section{References}\label{references}
+\chapter*{References}
+\addcontentsline{toc}{chapter}{References}
 
-{[}1{]} M. Bellare, P. Rogaway, D. Wagner, \emph{``EAX: A Cipher Mode
-that Prevents Tag-Malleability''}, EUROCRYPT 2003, LNCS 2656,
-pp.~389--403.
+[1] M. Bellare, P. Rogaway, D. Wagner, ``EAX: A Cipher Mode that Prevents
+Tag-Malleability'', EUROCRYPT 2003, LNCS 2656, pp. 389--403.
 
-{[}2{]} K. Moriarty, B. Kaliski, J. Rusch, et al., \emph{PKCS \#5:
-Password-Based Cryptography Specification, Version 2.1}, RFC 8018,
-Internet Engineering Task Force, June 2016.
+[2] K. Moriarty, B. Kaliski, J. Rusch, et al., ``PKCS \#5: Password-Based
+Cryptography Specification, Version 2.1'', RFC 8018, Internet Engineering
+Task Force, June 2016.
 
-{[}3{]} H. Krawczyk, R. E. Eijk, \emph{HMAC-based Extract-and-Expand Key
-Derivation Function (HKDF)}, RFC 5869, Internet Engineering Task Force,
-May 2010.
+[3] H. Krawczyk, P. Eijk, ``HMAC-based Extract-and-Expand Key Derivation
+Function (HKDF)'', RFC 5869, Internet Engineering Task Force, May 2010.
 
-{[}4{]} OWASP Foundation, \emph{Password Storage Cheat Sheet}, OWASP
-Cheat Sheet Series.
+[4] OWASP Foundation, ``Password Storage Cheat Sheet'', OWASP Cheat Sheet
+Series.
 
-{[}5{]} Python Software Foundation, \emph{Python 3 Documentation ---
-\texttt{queue} --- A synchronized queue class}, and
-\emph{\texttt{threading} --- Thread-based parallelism}.
+[5] Python Software Foundation, ``Python 3 Documentation ---
+\texttt{queue}: A synchronized queue class; \texttt{threading}: Thread-based
+parallelism''.
 
-{[}6{]} Python Software Foundation, \emph{Python 3 Documentation ---
-Global Interpreter Lock}, and \emph{FAQ: What kinds of global value
-mutation are thread-safe?}
+[6] Python Software Foundation, ``Global Interpreter Lock and Thread
+Safety'', Python 3 Documentation.
 
-{[}7{]} M. Dworkin, \emph{Recommendation for Block Cipher Modes of
-Operation: Galois/Counter Mode (GCM) and GMAC}, NIST Special Publication
-800-38E, National Institute of Standards and Technology, November 2005.
+[7] M. Dworkin, ``Recommendation for Block Cipher Modes of Operation:
+Galois/Counter Mode (GCM) and GMAC'', NIST Special Publication 800-38E,
+National Institute of Standards and Technology, November 2005.
 
-{[}8{]} Python Software Foundation, \emph{PEP 703 --- Making the Global
-Interpreter Lock Optional in CPython}.
+[8] Python Software Foundation, ``PEP 703 --- Making the Global Interpreter
+Lock Optional in CPython''.
 
-{[}9{]} Python Software Foundation, \emph{PEP 779 --- Criteria for
-supported status for free-threaded Python}; and \emph{Status of Python
-versions}, Python Developer's Guide.
+[9] Python Software Foundation, ``PEP 779 --- Criteria for Supported Status
+for Free-Threaded Python''; ``Status of Python Versions'', Python
+Developer's Guide.
+
+[10] M. Bellare, P. Rogaway, ``Optimal Asymmetric Encryption'', EUROCRYPT
+1994, LNCS 765, pp. 423--439.
+
+[11] M. Bellare, P. Rogaway, ``The Exact Security of Digital Signatures: How
+to Sign with RSA and Rabin'', ACM Conference on Computer and Communications
+Security, 1996; RFC 8017, ``PKCS \#1: RSA Cryptography Specifications
+Version 2.2'', Internet Engineering Task Force, November 2017.
+
+[12] National Institute of Standards and Technology, ``Secure Hash Standard
+(SHS)'', FIPS PUB 180-4, August 2012.
+
+[13] J. Katz, Y. Lindell, ``Introduction to Modern Cryptography'', 2nd
+edition, Chapman \& Hall/CRC, 2014.
 
 \end{document}
-

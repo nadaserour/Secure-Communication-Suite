@@ -465,7 +465,7 @@ Live key rotation (key_storage -> key_provider)
 
 Test results at the time of writing: **27 new tests** in the Member 5 section of
 `tests/test_communication.py`. After all four members' branches were merged into
-`main`, the whole suite is **236 passed**, with no skips.
+`main`, the whole suite is **237 passed**, with no skips.
 
 ### 16.2 Socket integration (added later)
 
