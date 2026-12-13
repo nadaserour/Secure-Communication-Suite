@@ -41,6 +41,8 @@ work (see README "Known limits").
 """
 import hashlib
 import hmac
+import json
+import os
 import secrets
 import threading
 from collections import deque
@@ -206,14 +208,65 @@ class PeerTrustStore:
     """Locally pinned peer fingerprints. Verification fails closed.
 
     A peer key is usable only if its fingerprint was pinned here
-    beforehand (out-of-band: in person, by phone, pasted fingerprint).
-    There is deliberately no trust-on-first-use mode: a server that is
-    not trusted with content must not be trusted to introduce keys.
+    beforehand—either pre-pinned out-of-band (in person, by phone, pasted
+    fingerprint) or confirmed by the user on first use after visually
+    comparing the server-presented fingerprint with the peer's own
+    client. There is no silent trust-on-first-use: without an explicit
+    pin/confirmation a server that is not trusted with content must not
+    be trusted to introduce keys.
+
+    With `path`, pins persist as a small JSON file (fingerprints only,
+    written atomically) and are reloaded on construction. A corrupt
+    file raises MessagingError rather than silently dropping pins.
     """
 
-    def __init__(self):
-        self._lock = threading.Lock()
+    def __init__(self, path=None):
+        self._lock = threading.RLock()
+        self._path = os.fspath(path) if path is not None else None
         self._pins: Dict[str, str] = {}
+        if self._path is not None:
+            self._load()
+
+    def _load(self) -> None:
+        if not os.path.exists(self._path):
+            return
+        try:
+            with open(self._path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+            if not isinstance(raw, dict):
+                raise ValueError("pin file must contain a JSON object")
+            self._pins = {
+                _normalize_username(name): self._check_fingerprint(fp)
+                for name, fp in raw.items()
+            }
+        except (OSError, ValueError, TypeError) as exc:
+            raise MessagingError(
+                f"could not read trusted peers file {self._path!r} "
+                "(corrupt or unreadable); delete it to start over") from exc
+
+    def _save(self, pins: Dict[str, str]) -> None:
+        """Atomically persist `pins`; raises MessagingError on failure."""
+        if self._path is None:
+            return
+        folder = os.path.dirname(self._path)
+        try:
+            if folder:
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+                try:
+                    os.chmod(folder, 0o700)
+                except OSError:
+                    pass
+            tmp = self._path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(pins, handle, indent=2, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._path)
+        except OSError as exc:
+            raise MessagingError(
+                f"could not save trusted peers file {self._path!r}") from exc
 
     @staticmethod
     def _check_fingerprint(value) -> str:
@@ -235,8 +288,25 @@ class PeerTrustStore:
             existing = self._pins.get(user)
             if existing is not None and existing != expected:
                 raise PeerKeyChanged(f"pinned fingerprint for {user!r} changed")
-            self._pins[user] = expected
+            updated = dict(self._pins)
+            updated[user] = expected
+            self._save(updated)
+            self._pins = updated
             return expected
+
+    def remove(self, username) -> bool:
+        """Forget a pin. Returns True if one existed. The peer's next key must be re-confirmed."""
+        if not isinstance(username, str):
+            return False
+        user = username.lower()
+        with self._lock:
+            if user not in self._pins:
+                return False
+            updated = dict(self._pins)
+            del updated[user]
+            self._save(updated)
+            self._pins = updated
+            return True
 
     def expected_fingerprint(self, username) -> Optional[str]:
         if not isinstance(username, str):

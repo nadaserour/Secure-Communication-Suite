@@ -29,4 +29,5 @@ DEFAULT_PORT = 5050
 DATA_DIR = "data"
 USER_DB_FILE = "data/users.json"
 SERVER_PIN_FILE = "data/known_server.pem"
+TRUSTED_PEERS_DIR = "data/trusted_peers"  # per-user pinned E2EE peer fingerprints
 KEY_STORE_DIR = "data/keys"        # encrypted key store (key_storage reads this)

@@ -90,8 +90,22 @@ def _ensure_client_identity(client, username):
     return identity
 
 
+def _confirm_peer_key(username: str, fingerprint: str) -> bool:
+    """Confirm-on-first-use prompt for an unpinned peer key.
+
+    The fingerprint came from the server, so it is only trustworthy if
+    the user compares it with the fingerprint printed by the peer's own
+    client (displayed on the peer's screen, never routed via the server).
+    """
+    print(f"Server presented fingerprint for {username}: {fingerprint}")
+    print(f"Compare it with the fingerprint printed by {username}'s own client.")
+    answer = input("Pin this key? [y/N] > ").strip().lower()
+    return answer in ("y", "yes")
+
+
 def run_client(args, client_class=SecureClient):
-    client = client_class(args.host, args.port, pin_path=settings.SERVER_PIN_FILE)
+    client = client_class(args.host, args.port, pin_path=settings.SERVER_PIN_FILE,
+                          trusted_peers_dir=settings.TRUSTED_PEERS_DIR)
     try:
         print("Server fingerprint:", client.connect())
         while True:
@@ -112,8 +126,11 @@ def run_client(args, client_class=SecureClient):
         print("Logged in. Commands:")
         print("  /send <username> <message>   end-to-end encrypted (server cannot read it)")
         print("  /inbox                       fetch and decrypt your E2EE mail")
-        print("  /trust <username> <fingerprint>  pin a peer's E2EE fingerprint (required before /send)")
+        print("  /trust <username> <fingerprint>  pre-pin a peer's E2EE fingerprint")
+        print("  /forget <username>           remove a pin (next key must be re-confirmed)")
         print("  /whoami, /fingerprint, /quit       plain text echoes via the server")
+        print("First time you message a peer, the client shows the server-presented")
+        print("fingerprint and asks to confirm — compare it with the peer's screen.")
         identity = getattr(client, "identity", None)
         if identity is not None:
             print("Your E2EE fingerprint:", identity.fingerprint)
@@ -137,15 +154,27 @@ def run_client(args, client_class=SecureClient):
                     else:
                         pinned = client.trust_peer_fingerprint(parts[1], parts[2])
                         print(f"Trusted {parts[1].lower()}: {pinned}")
+                elif command.startswith("/forget"):
+                    parts = command.split()
+                    if len(parts) != 2:
+                        print("Usage: /forget <username>")
+                    else:
+                        answer = input(
+                            f"Forget pinned key for {parts[1].lower()}? [y/N] > ").strip().lower()
+                        if answer in ("y", "yes"):
+                            print("Forgotten." if client.forget_peer(parts[1])
+                                  else "No pin stored for that user.")
+                        else:
+                            print("Kept.")
                 elif command.startswith("/send"):
                     parts = command.split(maxsplit=2)
                     if len(parts) != 3:
                         print("Usage: /send <username> <message>")
                     else:
-                        resp = client.send_encrypted(parts[1], parts[2])
+                        resp = client.send_encrypted(parts[1], parts[2], confirm=_confirm_peer_key)
                         print(f"Sent to {parts[1].lower()} (message_id={resp.get('message_id')})")
                 elif command == "/inbox":
-                    messages = client.receive_encrypted()
+                    messages = client.receive_encrypted(confirm=_confirm_peer_key)
                     if not messages:
                         print("No messages.")
                     for message in messages:

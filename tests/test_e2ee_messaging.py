@@ -3,6 +3,7 @@ but cannot decrypt message content sealed to the recipient's RSA key.
 """
 import getpass
 import io
+import json
 import queue
 import re
 import sys
@@ -115,6 +116,28 @@ def test_directory_binds_key_once_and_trust_fails_closed(identities):
         trust.require("bob", identities["bob"].public_pem)
     with pytest.raises(PeerKeyChanged):
         trust.pin("bob", identities["bob"].public_pem)
+
+
+def test_peer_trust_store_persists_removes_and_fails_closed_on_corruption(tmp_path, identities):
+    path = tmp_path / "alice" / "pins.json"
+    store = PeerTrustStore(path)
+    assert store.pin("bob", identities["bob"].public_pem) == identities["bob"].fingerprint
+
+    reloaded = PeerTrustStore(path)
+    assert reloaded.verify("bob", identities["bob"].public_pem)
+    assert reloaded.remove("bob") is True
+    assert PeerTrustStore(path).verify("bob", identities["bob"].public_pem) is False
+    assert reloaded.remove("bob") is False
+
+    path.write_text("this is not json", encoding="utf-8")
+    with pytest.raises(MessagingError, match="trusted peers file"):
+        PeerTrustStore(path)
+
+    # The threaded client forwards trusted_peers_dir and loads pins on set_identity.
+    threaded = ThreadedSecureClient("127.0.0.1", 1, trusted_peers_dir=str(tmp_path / "tp"))
+    threaded.set_identity(identities["alice"])
+    threaded.trust_peer("bob", identities["bob"].public_pem)
+    assert (tmp_path / "tp" / "alice.json").is_file()
 
 
 def test_identity_requires_matching_keypair(identities):
@@ -318,6 +341,43 @@ def test_substituted_sender_key_rejected_by_recipient_pin(service, identities):
         _close(bob, alice)
 
 
+def test_confirm_on_first_use_decline_then_accept(service, identities):
+    server, host, port, pin = service
+    alice_id, bob_id = identities["alice"], identities["bob"]
+    alice = _logged_client(host, port, pin, alice_id, "bob", None)   # no pre-pin
+    bob = _logged_client(host, port, pin, bob_id, "alice", alice_id.public_pem)
+    try:
+        seen = []
+
+        def decline(username, fingerprint):
+            seen.append((username, fingerprint))
+            return False
+
+        with pytest.raises(ChannelError, match="not trusted"):
+            alice.send_encrypted("bob", "hi", confirm=decline)
+        assert seen == [("bob", bob_id.fingerprint)]
+        assert server.inbox.count("bob") == 0
+        assert alice._trust.expected_fingerprint("bob") is None
+
+        # Default remains fail-closed without a confirm callback.
+        with pytest.raises(ChannelError):
+            alice.send_encrypted("bob", "hi")
+
+        def accept(username, fingerprint):
+            seen.append((username, fingerprint))
+            return True
+
+        assert alice.send_encrypted("bob", "first", confirm=accept)["ok"]
+
+        def explode(username, fingerprint):  # pinned now: must never be consulted
+            raise AssertionError("confirm consulted for an already-pinned peer")
+
+        assert alice.send_encrypted("bob", "second", confirm=explode)["ok"]
+        assert [m.text for m in bob.receive_encrypted()] == ["first", "second"]
+    finally:
+        _close(bob, alice)
+
+
 def test_register_with_invalid_public_key_creates_no_user(service, identities):
     server, host, port, pin = service
     client = SecureClient(host, port, pin_path=pin)
@@ -392,10 +452,11 @@ def _wait_for(predicate, timeout=20):
     return False
 
 
-def test_two_interactive_clients_exchange_e2ee_message(service, monkeypatch):
-    """Drive two `main.py client` sessions: trust fingerprints, /send, /inbox."""
+def test_two_interactive_clients_exchange_e2ee_message(service, monkeypatch, tmp_path):
+    """Drive two `main.py client` sessions: confirm-on-first-use, /send, /inbox."""
     server, host, port, pin = service
     monkeypatch.setattr(cli.settings, "SERVER_PIN_FILE", pin)
+    monkeypatch.setattr(cli.settings, "TRUSTED_PEERS_DIR", str(tmp_path / "trusted"))
 
     capture = _Capture()
     monkeypatch.setattr(sys, "stdout", capture)
@@ -427,13 +488,36 @@ def test_two_interactive_clients_exchange_e2ee_message(service, monkeypatch):
         bob_fingerprint, alice_fingerprint = re.findall(
             r"Your E2EE fingerprint: ([0-9a-f]{64})", capture.text())[:2]
 
-        queues["bob"].put(f"/trust alice {alice_fingerprint}")
-        queues["alice"].put(f"/trust bob {bob_fingerprint}")
+        # No manual /trust: Alice's first /send prompts with the fingerprint
+        # the server presented; it must match Bob's own printed fingerprint.
         queues["alice"].put("/send bob hello via interactive clients")
+        presented_bob = lambda: re.search(  # noqa: E731
+            r"Server presented fingerprint for bob: ([0-9a-f]{64})", capture.text())
+        assert _wait_for(lambda: presented_bob() is not None), capture.text()
+        assert presented_bob().group(1) == bob_fingerprint
+        queues["alice"].put("y")
         assert _wait_for(lambda: server.inbox.count("bob") == 1), capture.text()
 
         queues["bob"].put("/inbox")
-        assert _wait_for(lambda: "[alice] hello via interactive clients" in capture.text()), capture.text()
+        presented_alice = lambda: re.search(  # noqa: E731
+            r"Server presented fingerprint for alice: ([0-9a-f]{64})", capture.text())
+        assert _wait_for(lambda: presented_alice() is not None), capture.text()
+        assert presented_alice().group(1) == alice_fingerprint
+        queues["bob"].put("y")
+        assert _wait_for(
+            lambda: "[alice] hello via interactive clients" in capture.text()), capture.text()
+
+        # Both keys are pinned now: a second message needs no confirmation.
+        queues["alice"].put("/send bob second message")
+        assert _wait_for(lambda: server.inbox.count("bob") == 1), capture.text()
+        queues["bob"].put("/inbox")
+        assert _wait_for(lambda: "[alice] second message" in capture.text()), capture.text()
+
+        # Confirmed pins were persisted per user.
+        assert json.loads((tmp_path / "trusted" / "alice.json").read_text()) == {
+            "bob": bob_fingerprint}
+        assert json.loads((tmp_path / "trusted" / "bob.json").read_text()) == {
+            "alice": alice_fingerprint}
     finally:
         for name, q in queues.items():
             q.put("/quit")

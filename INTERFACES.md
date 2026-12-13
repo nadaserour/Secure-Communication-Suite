@@ -67,12 +67,15 @@ SecureServer(auth, sessions, host, port).start()      SecureClient(host, port, p
 SecureClient.register(u, p, public_key=None)          # publishes the E2EE public key if given / identity set
 SecureClient.set_identity(ClientIdentity)             # local E2EE identity; private key never sent
 SecureClient.trust_peer(username, public_pem)         # pin expected peer fingerprint (fails closed)
-SecureClient.send_encrypted(recipient, text) -> dict  # inner hybrid envelope, opaque to the server
-SecureClient.receive_encrypted() -> [ReceivedMessage] # decrypts mailbox envelopes locally
+SecureClient.forget_peer(username) -> bool            # remove a pin; next key must be re-confirmed
+SecureClient.fetch_peer_key(username, confirm=None)   # server key; confirm(u, fingerprint)->bool pins on first use
+SecureClient.send_encrypted(recipient, text, confirm=None) -> dict  # inner hybrid envelope, opaque to the server
+SecureClient.receive_encrypted(confirm=None) -> [ReceivedMessage]   # decrypts mailbox envelopes locally
+# SecureClient(..., trusted_peers_dir=dir): pins persist per username as <dir>/<username>.json
 # src/communication/secure_messaging.py
 ClientIdentity.generate(username) / .from_private_key(username, pem)   # .username/.private_pem/.public_pem/.fingerprint
 PublicKeyDirectory.publish(username, pem) / .get(username)             # server-side, immutable binding
-PeerTrustStore.pin(username, pem) / .require(username, pem)            # client-side fingerprint pins
+PeerTrustStore(path=None).pin(...) / .require(...) / .remove(u)        # client fingerprint pins, optional JSON persistence
 OpaqueInbox.append(...) / .drain(user) / .peek(user)                   # server mailbox of ciphertext only
 build_e2ee_envelope(identity, recipient_pem, text, *, counter) / open_e2ee_envelope(...)
 ReplayGuard.check/record(sender, counter, envelope)                    # stored-message replay defense
@@ -94,7 +97,8 @@ ReplayGuard.check/record(sender, counter, envelope)                    # stored-
 ## End-to-end encrypted messaging (nested inside the secure channel)
 ```
 register (optional "public_key" PEM)  -> server binds it to the username, immutably; private key never sent
-{"action":"public_key","username":u}  -> {"public_key":PEM,"fingerprint":hex}   (client verifies its local pin)
+{"action":"public_key","username":u}  -> {"public_key":PEM,"fingerprint":hex}   (client verifies its local pin;
+   if unpinned, confirm-on-first-use shows the fingerprint for visual comparison with the peer's own client)
 {"action":"send","to":u,"envelope":base64(inner hybrid envelope)}
 {"action":"inbox"}                    -> {"messages":[{id,sender,recipient,counter,timestamp,envelope}, ...]}
 ```

@@ -25,7 +25,7 @@ import socket
 import socketserver
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from config import settings
 from src.authentication.session_manager import SessionManager
@@ -278,7 +278,8 @@ class ChannelError(Exception):
 
 
 class SecureClient:
-    def __init__(self, host: str, port: int, pin_path: Optional[str] = None, timeout: float = 15):
+    def __init__(self, host: str, port: int, pin_path: Optional[str] = None, timeout: float = 15,
+                 trusted_peers_dir: Optional[str] = None):
         self.host, self.port, self.pin_path, self.timeout = host, port, pin_path, timeout
         self.token = None
         self.username = None
@@ -289,7 +290,9 @@ class SecureClient:
         # End-to-end layer (client-side only; the private key never
         # leaves this object): identity, pinned peer fingerprints,
         # a monotonic send counter, and replay state for received mail.
+        # With trusted_peers_dir, pins persist per identity username.
         self._identity: Optional[ClientIdentity] = None
+        self._trusted_peers_dir = trusted_peers_dir
         self._trust = PeerTrustStore()
         self._e2ee_send_counter = 0
         self._replay_guard = ReplayGuard()
@@ -388,10 +391,17 @@ class SecureClient:
         return self._identity
 
     def set_identity(self, identity: ClientIdentity) -> None:
-        """Attach the local E2EE identity. Its private key is never sent anywhere."""
+        """Attach the local E2EE identity. Its private key is never sent anywhere.
+
+        With `trusted_peers_dir`, the persisted pins for this username are
+        loaded; a corrupt pin file raises MessagingError (fail closed).
+        """
         if not isinstance(identity, ClientIdentity):
             raise ChannelError("set_identity needs a ClientIdentity")
         self._identity = identity
+        if self._trusted_peers_dir is not None:
+            self._trust = PeerTrustStore(
+                os.path.join(self._trusted_peers_dir, f"{identity.username}.json"))
 
     def trust_peer(self, username: str, public_pem) -> str:
         """Pin a peer's expected public key. Returns its fingerprint."""
@@ -399,6 +409,10 @@ class SecureClient:
 
     def trust_peer_fingerprint(self, username: str, fingerprint: str) -> str:
         return self._trust.pin_fingerprint(username, fingerprint)
+
+    def forget_peer(self, username: str) -> bool:
+        """Remove a pinned peer fingerprint. The next key from the server must be re-confirmed."""
+        return self._trust.remove(username)
 
     def _require_e2ee_ready(self, action: str) -> ClientIdentity:
         if self._identity is None:
@@ -409,12 +423,20 @@ class SecureClient:
             raise ChannelError("identity does not match the logged-in user")
         return self._identity
 
-    def fetch_peer_key(self, username: str) -> bytes:
-        """Fetch a peer's public key from the server and verify it against the local pin.
+    def fetch_peer_key(self, username: str,
+                       confirm: Optional[Callable[[str, str], bool]] = None) -> bytes:
+        """Fetch a peer's public key from the server and verify it before use.
 
-        Fails closed: with no pin, or a pin that no longer matches,
-        the fetched key is refused. The server therefore cannot
+        Fails closed by default: with no pin, or a pin that no longer
+        matches, the fetched key is refused, so the server cannot
         substitute its own key for a peer's.
+
+        Confirm-on-first-use: with no pin, `confirm(username, fingerprint)`
+        is consulted (e.g. the user visually compares the fingerprint
+        with the one printed by the peer's own client). Only an explicit
+        True pins the key; the server-supplied fingerprint label is also
+        cross-checked against the PEM itself. Once pinned, later
+        mismatches are rejected without consulting `confirm`.
         """
         try:
             target = validate_username(username).lower()
@@ -424,17 +446,32 @@ class SecureClient:
         if not resp.get("ok"):
             raise ChannelError(resp.get("error", "unknown recipient"))
         try:
-            return self._trust.require(target, resp.get("public_key"))
+            presented = normalize_public_pem(resp.get("public_key"))
+        except (ValueError, TypeError) as exc:
+            raise ChannelError("invalid public key from server") from exc
+        actual = fingerprint_of(presented)
+        claimed = resp.get("fingerprint")
+        if claimed is not None and str(claimed).lower() != actual:
+            raise ChannelError("server fingerprint does not match its public key")
+        if self._trust.expected_fingerprint(target) is None and confirm is not None:
+            if not confirm(target, actual):
+                raise ChannelError(f"public key for {target!r} not trusted")
+            self._trust.pin_fingerprint(target, actual)
+            return presented
+        try:
+            return self._trust.require(target, presented)
         except MessagingError as exc:
             raise ChannelError(str(exc)) from exc
 
-    def send_encrypted(self, recipient: str, text: str) -> dict:
+    def send_encrypted(self, recipient: str, text: str, *,
+                       confirm: Optional[Callable[[str, str], bool]] = None) -> dict:
         """Send `text` end-to-end encrypted to `recipient`.
 
         The message is sealed with a fresh AES key wrapped to the
         recipient's pinned public key and signed with this client's
         private key, then handed to the server as opaque ciphertext.
         The server authenticates the sender but cannot read the text.
+        `confirm` enables confirm-on-first-use for an unpinned recipient.
         """
         identity = self._require_e2ee_ready("sending")
         payload = validate_text(text)
@@ -442,7 +479,7 @@ class SecureClient:
             target = validate_username(recipient).lower()
         except ValidationError as exc:
             raise ChannelError("invalid recipient") from exc
-        peer_public = self.fetch_peer_key(target)
+        peer_public = self.fetch_peer_key(target, confirm=confirm)
         counter = self._e2ee_send_counter
         self._e2ee_send_counter += 1
         envelope = build_message(
@@ -453,12 +490,14 @@ class SecureClient:
             raise ChannelError(resp.get("error", "send failed"))
         return resp
 
-    def receive_encrypted(self) -> list:
+    def receive_encrypted(self, *,
+                          confirm: Optional[Callable[[str, str], bool]] = None) -> list:
         """Fetch this user's mailbox and decrypt every envelope locally.
 
         Returns ``ReceivedMessage`` objects in mailbox (FIFO) order.
         Each sender's key is fetched and checked against its pin
-        before use, and replayed envelopes are rejected.
+        before use (with `confirm` enabling confirm-on-first-use for
+        an unpinned sender), and replayed envelopes are rejected.
         """
         identity = self._require_e2ee_ready("receiving")
         resp = self.request({"action": "inbox"})
@@ -480,7 +519,7 @@ class SecureClient:
             if header.sender == identity.username:
                 sender_public = identity.public_pem
             else:
-                sender_public = self.fetch_peer_key(header.sender)
+                sender_public = self.fetch_peer_key(header.sender, confirm=confirm)
             self._replay_guard.check(header.sender, header.counter, envelope)
             try:
                 msg = open_message(

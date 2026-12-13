@@ -27,6 +27,9 @@ thread may receive another thread's reply, because replies are a FIFO stream
 and the wire format carries no correlation id. Use it for streaming /
 fire-and-forget traffic, or treat the replies as one ordered stream. The
 ordering inside the stream is total and the counters are strictly enforced.
+For the same reason, confirm-on-first-use key prompts (inherited
+`send_encrypted`/`receive_encrypted`) are for sequential, single-threaded
+use of this client; pre-pin peers before concurrent use.
 
 Run it with:  python main.py threaded   (or section 4 of: python main.py demo)
 """
@@ -46,8 +49,9 @@ class ThreadedSecureClient(SecureClient):
     """A `SecureClient` whose crypto runs on worker threads over a real socket."""
 
     def __init__(self, host: str, port: int, pin_path: Optional[str] = None,
-                 timeout: float = 15):
-        super().__init__(host, port, pin_path=pin_path, timeout=timeout)
+                 timeout: float = 15, trusted_peers_dir: Optional[str] = None):
+        super().__init__(host, port, pin_path=pin_path, timeout=timeout,
+                         trusted_peers_dir=trusted_peers_dir)
         self._sender: Optional[SecureSender] = None
         self._receiver: Optional[SecureReceiver] = None
         self._writer: Optional[threading.Thread] = None
