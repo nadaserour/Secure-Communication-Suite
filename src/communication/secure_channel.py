@@ -198,6 +198,10 @@ class SecureServer:
                 return {"ok": False, "error": "session invalid or expired"}, token
             if action == "whoami":
                 return {"ok": True, "user": user}, token
+            if action == "users":
+                entries = [{"username": name, "has_key": name in self.directory}
+                           for name in self.auth.usernames()]
+                return {"ok": True, "users": entries}, token
             if action == "public_key":
                 target_raw = req.get("username")
                 try:
@@ -381,6 +385,17 @@ class SecureClient:
 
     def whoami(self) -> dict:
         return self.request({"action": "whoami"})
+
+    def list_users(self) -> list:
+        """Registered users as [{username, has_key}, ...], sorted by username.
+
+        Requires login. `has_key` says whether the user has a registered
+        E2EE public key (only those can receive end-to-end messages).
+        """
+        resp = self.request({"action": "users"})
+        if not resp.get("ok"):
+            raise ChannelError(resp.get("error", "listing users failed"))
+        return resp.get("users", [])
 
     def echo(self, text) -> dict:
         return self.request({"action": "echo", "text": text})

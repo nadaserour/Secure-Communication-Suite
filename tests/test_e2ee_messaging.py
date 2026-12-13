@@ -236,6 +236,28 @@ def test_inboxes_are_isolated_per_user(service, identities):
         _close(bob, alice)
 
 
+def test_users_listing_requires_login_and_marks_e2ee_keys(service, identities):
+    _server, host, port, pin = service
+    alice, bob = _logged_pair(service, identities)
+    carol_client = SecureClient(host, port, pin_path=pin)
+    carol_client.connect()
+    assert carol_client.register("carol", PASSWORD)["ok"]   # registered without an E2EE key
+    unauthenticated = SecureClient(host, port, pin_path=pin)
+    unauthenticated.connect()
+    try:
+        assert alice.list_users() == [
+            {"username": "alice", "has_key": True},
+            {"username": "bob", "has_key": True},
+            {"username": "carol", "has_key": False},
+        ]
+        assert unauthenticated.request({"action": "users"}) == {
+            "ok": False, "error": "session invalid or expired"}
+    finally:
+        unauthenticated.close()
+        carol_client.close()
+        _close(bob, alice)
+
+
 def test_unknown_recipient_rejected(service, identities):
     server, *_ = service
     alice, bob = _logged_pair(service, identities)
@@ -518,6 +540,10 @@ def test_two_interactive_clients_exchange_e2ee_message(service, monkeypatch, tmp
             "bob": bob_fingerprint}
         assert json.loads((tmp_path / "trusted" / "bob.json").read_text()) == {
             "alice": alice_fingerprint}
+
+        queues["alice"].put("/users")
+        assert _wait_for(
+            lambda: "- alice" in capture.text() and "- bob" in capture.text()), capture.text()
     finally:
         for name, q in queues.items():
             q.put("/quit")

@@ -14,7 +14,7 @@ A Python suite that secures communication with AES, RSA, SHA-256, password-based
 | SHA-256, password hashing | Member 3 | Done |
 | Key storage, threaded workers | Member 5 | Done, 102 tests |
 
-**257 tests pass, with no skips.**
+**258 tests pass, with no skips.**
 
 Every module is implemented by its owner against the signatures in
 `INTERFACES.md`, and all four branches are merged into `main`.
@@ -60,7 +60,8 @@ confirm it matches the fingerprint on Bob's screen (type `y`); Bob's first
 > compare fingerprints, type y     > compare fingerprints, type y
 ```
 
-`bob` then sees `[alice] Meet at 10:00`. Manual pre-pinning with
+`bob` then sees `[alice] Meet at 10:00`. Type `/users` in either client to list
+registered usernames (users without an E2EE key are marked). Manual pre-pinning with
 `/trust <user> <fingerprint>` is still available, and `/forget <user>` removes
 a pin. Plain text still goes through `echo` (server-readable); only `/send` is
 end-to-end. Interactive identities live only in each client process, so keep

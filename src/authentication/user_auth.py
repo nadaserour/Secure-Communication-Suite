@@ -111,3 +111,8 @@ class UserAuth:
             return False
         with self._lock:
             return username.lower() in self._users
+
+    def usernames(self) -> list:
+        """Sorted registered usernames (no password hashes)."""
+        with self._lock:
+            return sorted(self._users)

@@ -128,6 +128,7 @@ def run_client(args, client_class=SecureClient):
         print("  /inbox                       fetch and decrypt your E2EE mail")
         print("  /trust <username> <fingerprint>  pre-pin a peer's E2EE fingerprint")
         print("  /forget <username>           remove a pin (next key must be re-confirmed)")
+        print("  /users                       list registered usernames")
         print("  /whoami, /fingerprint, /quit       plain text echoes via the server")
         print("First time you message a peer, the client shows the server-presented")
         print("fingerprint and asks to confirm — compare it with the peer's screen.")
@@ -144,6 +145,15 @@ def run_client(args, client_class=SecureClient):
                     return
                 if command == "/whoami":
                     print(client.whoami())
+                elif command == "/users":
+                    entries = client.list_users()
+                    if not entries:
+                        print("No registered users.")
+                    else:
+                        print("Registered users:")
+                        for entry in entries:
+                            suffix = "" if entry.get("has_key") else " (no E2EE key)"
+                            print(f"- {entry.get('username')}{suffix}")
                 elif command == "/fingerprint":
                     current = getattr(client, "identity", None)
                     print(current.fingerprint if current is not None else "no E2EE identity")

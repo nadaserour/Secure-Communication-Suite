@@ -65,6 +65,7 @@ SessionManager().create(u) -> token / .validate(token) -> username | None / .inv
 # src/communication/secure_channel.py
 SecureServer(auth, sessions, host, port).start()      SecureClient(host, port, pin_path).connect()
 SecureClient.register(u, p, public_key=None)          # publishes the E2EE public key if given / identity set
+SecureClient.list_users() -> [{username, has_key}]    # authenticated directory listing
 SecureClient.set_identity(ClientIdentity)             # local E2EE identity; private key never sent
 SecureClient.trust_peer(username, public_pem)         # pin expected peer fingerprint (fails closed)
 SecureClient.forget_peer(username) -> bool            # remove a pin; next key must be re-confirmed
@@ -92,7 +93,7 @@ ReplayGuard.check/record(sender, counter, envelope)                    # stored-
 1. client -> `{"type":"hello"}`  2. server -> `{"type":"server_hello","public_key":PEM}` (client pins it, TOFU)
 3. client -> `{"type":"key_exchange","wrapped_key":RSA-OAEP(AES session key)}`
 4. every later frame is a session-mode envelope; client sender=`client`, server sender=`server` (signed);
-   strict per-direction counters; requests: register, login, whoami, echo, logout.
+   strict per-direction counters; requests: register, login, whoami, users, echo, logout.
 
 ## End-to-end encrypted messaging (nested inside the secure channel)
 ```
