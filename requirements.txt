@@ -1,2 +1,2 @@
-pycryptodome
-pytest
+pycryptodome>=3.20
+pytest>=8.0
