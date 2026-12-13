@@ -22,7 +22,7 @@ Member 5 — Secure Communication Suite (CSE461)
 
 - `src/communication/secure_sender.py`, `secure_receiver.py`
 - `src/key_management/key_storage.py`
-- 213 tests, all passing
+- 228 tests, all passing
 
 > **Speaker notes.** Good morning. I am responsible for the two layers that sit *around*
 > the cryptography: the threaded pipeline that carries messages between threads, and the
@@ -162,7 +162,7 @@ immutable identity to its ciphertext, so editing the index breaks decryption.
 > without the passphrase — which means you cannot shut off a compromised key. A store
 > where everything is plaintext protects nothing. So: metadata in the clear, material
 > sealed. The second idea is the two KDFs doing two different jobs — PBKDF2 is slow on
-> purpose, HKDF is fast on purpose. Running PBKDF2 per message would cost 124 ms per
+> purpose, HKDF is fast on purpose. Running PBKDF2 per message would cost 85 ms per
 > message; this way it is paid once. The third idea is the associated data: it binds
 > `key_id`, `owner`, `key_type`, `version` and `created_at` to the ciphertext, so
 > editing the metadata is detected rather than obeyed.
@@ -206,7 +206,7 @@ stateDiagram-v2
 | Objective | Measurement | Result |
 |---|---|---|
 | **O1** | 16 producers × 250 messages | **4 000 sent, 4 000 received, 4 000 unique, 0 lost** |
-| | median throughput | **2 303 msg/s** |
+| | median throughput | **3 206 msg/s** |
 | **O2** | 4 hostile frames injected | **4 rejected, worker alive, next genuine message delivered** |
 | **O3** | raw key searched across the store directory | **not found**; wrong passphrase rejected; metadata and blob edits both detected |
 | **O4** | rotate / revoke / expire / delete | **all enforced**, including refusal to reactivate a revoked key |
@@ -215,7 +215,7 @@ stateDiagram-v2
 
 | Operation | Cost |
 |---|---|
-| PBKDF2 (600 000 iterations) | 124 ms — paid **once per store** |
+| PBKDF2 (600 000 iterations) | 85 ms — paid **once per store** |
 | `load_key` (cached) | **0.007 ms** per message |
 | `load_key` (uncached) | 8.6 ms per message |
 
@@ -235,12 +235,12 @@ stateDiagram-v2
 
 | Configuration | 2 000 messages | Throughput |
 |---|---|---|
-| Raw AES-EAX, no threads, no queues | 584 ms | 3 426 msg/s |
-| Through the two-thread pipeline | 849 ms | 2 356 msg/s |
-| **4** encryption workers + 1 decryption worker | 861 ms | **2 324 msg/s** |
+| Raw AES-EAX, no threads, no queues | 359 ms | 5 579 msg/s |
+| Through the two-thread pipeline | 619 ms | 3 233 msg/s |
+| **4** encryption workers + 1 decryption worker | 581 ms | **3 442 msg/s** |
 
-- Pipeline overhead: **1.45×** the raw cryptography — the price of moving it off the application thread
-- **Four encryption workers buy nothing (0.96×)** — one decryption worker and the GIL are the limit
+- Pipeline overhead: **1.73×** the raw cryptography — the price of moving it off the application thread
+- **Four encryption workers buy almost nothing (1.06×, consistent across 7 runs)** — one decryption worker and the GIL are the limit
 - So the single worker per direction is not a simplification — **it is what the measurement supports**
 - And it is what gives a *total order* per direction, on which the replay counter depends
 
@@ -248,12 +248,18 @@ stateDiagram-v2
 > most interesting and it is a *negative* result. The obvious instinct is that sixteen
 > producers should be faster than one, and when the throughput was flat I assumed a bug.
 > Measuring the alternatives showed the opposite: adding encryption workers gives
-> 0.96× — no improvement at all — because the single decryption worker that consumes
-> their output is the limit, and the GIL prevents the Python layer from running in
-> parallel. So the flat curve is not a defect. The single-worker design is what the
-> measurement supports, and it buys a total ordering per direction, which the replay
-> counter depends on. A worker pool would have cost the ordering guarantee and bought
-> nothing.
+> 1.06× — about 6 %, measured seven times with the configurations alternated to
+> cancel out drift in machine load — because the single decryption worker that
+> consumes their output is the limit, and the GIL prevents the Python layer from
+> running in parallel. So the flat curve is not a defect. The single-worker design is
+> what the measurement supports, and it buys a total ordering per direction, which the
+> replay counter depends on. A worker pool would have cost the ordering guarantee to
+> buy six per cent.
+>
+> One honesty note if it comes up: an earlier measurement on a different Python build
+> gave 0.96×, meaning no gain at all. Repeating it properly is what turned that into
+> the 1.06× above. The conclusion is the same either way, but I would rather report
+> the number I can defend than the stronger one I cannot.
 
 ---
 
@@ -310,12 +316,12 @@ Slide 8. Say so and move on — do not debug live.
 
 | # | Likely question | Answer |
 |---|---|---|
-| 1 | **Why not just use a thread pool instead of a single worker per direction?** | Measured: four encryption workers gave 0.96× — no gain. One decryption worker and the GIL are the limit. A pool would also destroy the total ordering per direction, which the replay counter depends on. |
-| 2 | **Is a single worker a bottleneck?** | Yes, by design, and the cost is measured: the ceiling is ~2 300 msg/s regardless of producer count. For this workload that ceiling is far above what the service needs, and the alternative buys nothing. |
+| 1 | **Why not just use a thread pool instead of a single worker per direction?** | Measured: four encryption workers gave 1.06× — about 6 %, consistent across seven runs. One decryption worker and the GIL are the limit. A pool would also destroy the total ordering per direction, which the replay counter depends on. |
+| 2 | **Is a single worker a bottleneck?** | Yes, by design, and the cost is measured: the ceiling is ~3 200 msg/s regardless of producer count. For this workload that ceiling is far above what the service needs, and the alternative buys six per cent at the price of the ordering guarantee. |
 | 3 | **Why is the metadata not encrypted too?** | Because listing and revocation must work *without* the passphrase. If the index were sealed, a compromised key could not be shut off. The material is sealed; the metadata is authenticated by being bound to each blob as associated data. |
 | 4 | **What stops someone editing `status: REVOKED` back to `ACTIVE`?** | Two things: `load_key` refuses revoked records regardless, and revocation deletes the material by default, so there is nothing left to resurrect. An index-level HMAC would close the gap fully — it is listed as future work. |
 | 5 | **Why PBKDF2 rather than bcrypt or Argon2?** | The interface contract allows any of them. PBKDF2 with 600 000 iterations is the OWASP recommendation and is implemented in the standard library, so it has no platform dependency. Argon2 would be preferable if a dependency were acceptable. |
-| 6 | **Why derive once per store rather than per key?** | Deriving per key would cost 124 ms per message. The compromise is PBKDF2 once for the master key and HKDF per blob — each blob still gets an independent key and salt, and the hot path costs 0.007 ms. |
+| 6 | **Why derive once per store rather than per key?** | Deriving per key would cost 85 ms per message. The compromise is PBKDF2 once for the master key and HKDF per blob — each blob still gets an independent key and salt, and the hot path costs 0.004 ms. |
 | 7 | **What happens if the queue is full?** | `put()` blocks, which is the intended backpressure. `stop()` is a two-phase shutdown so backpressure cannot prevent the service from stopping. |
 | 8 | **How is ordering guaranteed?** | One worker per direction consumes its queue in FIFO order, so the order is total within a direction. Across independent producers the order is arrival order, which is all that can be guaranteed. |
 | 9 | **Why `RLock` and not `Lock`?** | `rotate_key` calls `save_key` internally while already holding the lock. A plain `Lock` would deadlock on that re-entry. |

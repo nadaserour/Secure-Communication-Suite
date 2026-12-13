@@ -303,27 +303,29 @@ than around the functions:
 | O4 — lifecycle enforcement | Rotation, revocation, expiry, deletion and their refusal paths, each with the negative case as well as the positive one |
 | O5 — explainability | The implementation is checked against the design documents, which record the reason for every mechanism and every deviation |
 
-The suite totals **213 tests, all passing, with no skips**.
+The suite totals **228 tests, all passing, with no skips**.
 
 ---
 
 ## 4. Results and analysis
 
-All figures were measured on the development machine (Python 3.14, pycryptodome
-4.7.0) with `python demo_member5.py`.
+All figures were measured on the development machine (Python 3.12.13,
+pycryptodome 4.7.0) with `python demo_member5.py`. Each figure below is the
+median of repeated runs, because the differences being discussed are small
+enough that a single sample would not support the conclusions drawn.
 
 ### 4.1 Objective O1 — throughput and loss
 
 | Producers × messages | Sent | Received | Unique | Lost / duplicated | Throughput |
 |---|---|---|---|---|---|
-| 1 × 250 | 250 | 250 | 250 | 0 | 2 374 msg/s |
-| 2 × 250 | 500 | 500 | 500 | 0 | 2 296 msg/s |
-| 4 × 250 | 1 000 | 1 000 | 1 000 | 0 | 2 505 msg/s |
-| 8 × 250 | 2 000 | 2 000 | 2 000 | 0 | 2 247 msg/s |
-| 16 × 250 | 4 000 | 4 000 | 4 000 | 0 | 2 333 msg/s |
+| 1 × 250 | 250 | 250 | 250 | 0 | 3 332 msg/s |
+| 2 × 250 | 500 | 500 | 500 | 0 | 3 275 msg/s |
+| 4 × 250 | 1 000 | 1 000 | 1 000 | 0 | 3 229 msg/s |
+| 8 × 250 | 2 000 | 2 000 | 2 000 | 0 | 3 164 msg/s |
+| 16 × 250 | 4 000 | 4 000 | 4 000 | 0 | 3 151 msg/s |
 
-Over three repeated runs of the 8 × 250 case: median **2 303 msg/s**, range
-2 287 – 2 353 msg/s.
+Over five repeated runs of the 8 × 250 case: median **3 206 msg/s**, range
+3 096 – 3 278 msg/s.
 
 **O1 is met.** No message was lost, duplicated or reordered in any run, across
 4 000 messages and 16 concurrent producers.
@@ -331,56 +333,66 @@ Over three repeated runs of the 8 × 250 case: median **2 303 msg/s**, range
 ### 4.2 Analysis: why throughput does not scale with producers
 
 The table shows something that is easy to misread as a defect: throughput is
-**flat** at roughly 2 300 msg/s whether one producer or sixteen are feeding the
-pipeline. The naive expectation is that sixteen producers should be faster than
-one.
+**flat** at roughly 3 200 msg/s whether one producer or sixteen are feeding the
+pipeline — if anything it falls slightly, by about 5 %. The naive expectation
+is that sixteen producers should be faster than one.
 
 The measurement explains it. Comparing the same work performed three ways:
 
 | Configuration | Time for 2 000 messages | Throughput |
 |---|---|---|
-| Raw AES-EAX encrypt + decrypt, no threads, no queues | 584 ms | 3 426 msg/s |
-| Through the two-thread pipeline | 849 ms | 2 356 msg/s |
-| 4 encryption workers + 1 decryption worker | 861 ms | 2 324 msg/s |
+| Raw AES-EAX encrypt + decrypt, no threads, no queues | 359 ms | 5 579 msg/s |
+| Through the two-thread pipeline | 619 ms | 3 233 msg/s |
+| 4 encryption workers + 1 decryption worker | 581 ms | 3 442 msg/s |
 
 Three conclusions follow.
 
-**First, the pipeline costs 1.45× the raw cryptography.** Queueing, thread
+**First, the pipeline costs 1.73× the raw cryptography.** Queueing, thread
 handover and the extra EAX operation in the decrypt path account for the
 difference. This is a reasonable price for moving the cryptography off the
 application's thread, and it is the right trade for a service whose application
 thread has other work to do.
 
-**Second, adding encryption workers buys nothing** — 0.96×, that is, no
-improvement at all. Two workers cannot exceed the throughput of the one
-decryption worker that consumes their output, and the GIL prevents the Python
-level of the pipeline from running genuinely in parallel [6]. The design's
-single encryption worker is therefore not a simplification; it is what the
-measurement supports.
+**Second, adding encryption workers buys almost nothing** — 1.06×, that is, a
+6 % improvement. Seven alternating runs gave ratios between 1.02× and 1.10×,
+so the gain is real but small and consistent. Two workers cannot exceed the
+throughput of the one decryption worker that consumes their output, and the GIL
+prevents the Python level of the pipeline from running genuinely in parallel
+[6]. A 6 % gain is not worth losing the total ordering described below, so the
+design's single encryption worker is what the measurement supports.
+
+> **A note on how this figure was reached.** An earlier measurement on a
+> different Python build gave 0.96× — that is, no gain at all. Repeating the
+> comparison seven times with the configurations alternated to cancel out drift
+> in machine load produced the 1.06× reported here. The conclusion is unchanged
+> in both cases: the gain from extra encryption workers is at the level of
+> noise, not the order-of-magnitude improvement a worker pool would be expected
+> to deliver. It is recorded here because a single sample would have supported
+> the stronger claim, and the stronger claim would not have been sound.
 
 **Third, and most importantly, the flat curve is the design working as intended.**
 A single worker per direction is what gives a *total order* on the messages in
 that direction. Messages are encrypted in the order they were queued and
 decrypted in the order they were encrypted. The price — a ceiling that does not
 move with producer count — is paid knowingly, and the alternative (a worker pool)
-would have bought no measurable throughput while destroying the ordering
+would have bought a few per cent of throughput while destroying the ordering
 guarantee and the per-direction replay counter that depends on it.
 
 ### 4.3 Analysis: the cost of the key-management primitives
 
 | Operation | Cost |
 |---|---|
-| PBKDF2-HMAC-SHA256, 600 000 iterations | **124 ms** per derivation |
-| `save_key` (including the blob write) | **7.7 ms** per key |
-| `load_key` (cached) | **0.007 ms** per key |
-| `load_key` (uncached, cold) | **8.6 ms** per key |
+| PBKDF2-HMAC-SHA256, 600 000 iterations | **85 ms** per derivation |
+| `save_key` (including the blob write) | **4.5 ms** per key |
+| `load_key` (cached) | **0.004 ms** per key |
+| `load_key` (uncached, cold) | **4.2 ms** per key |
 
 These numbers are the justification for the design in §3.2. A naïve
-implementation that derived a key per message would spend **124 ms on
-cryptography for every message** — roughly 8 messages per second, two orders of
+implementation that derived a key per message would spend **85 ms on
+cryptography for every message** — roughly 12 messages per second, two orders of
 magnitude below the pipeline's measured rate. Deriving once per store and
-caching per key brings the per-message cost to **0.007 ms**, a factor of about
-17 000 cheaper than the naïve version.
+caching per key brings the per-message cost to **0.004 ms**, a factor of about
+21 000 cheaper than the naïve version.
 
 This is also why the KDF iteration count can be set at the OWASP-recommended
 600 000 without a performance penalty in the message path: the passphrase is
@@ -465,7 +477,7 @@ The four objectives are met, and the analysis above is as informative as the
 results themselves.
 
 **O1** is met: 4 000 messages across 16 concurrent producers with zero loss,
-duplication or reordering, at a median 2 303 msg/s.
+duplication or reordering, at a median 3 206 msg/s.
 
 **O2** is met: every hostile frame tested was rejected and reported, and the
 pipeline survived all of them.
@@ -480,14 +492,14 @@ because a revocation that can be undone is not a revocation.
 
 The most useful finding is not a number but a design confirmation. The
 measurement in §4.2 shows that adding encryption workers would have bought
-**no measurable throughput** (0.96×) while destroying the ordering guarantee
-that the per-direction replay counter depends on. The single-worker-per-direction
-design is therefore not a simplification to be improved on later; it is the
-correct trade, confirmed by measurement. The related decision to derive the
-master key once and cache per key (§3.2) is what allows the store to use the
-OWASP-recommended 600 000 PBKDF2 iterations while still serving messages at
-2 300 per second — a factor of about 17 000 cheaper per message than deriving
-on every call.
+**about 6 % more throughput** (1.06×, consistent across seven runs) while
+destroying the ordering guarantee that the per-direction replay counter depends
+on. The single-worker-per-direction design is therefore not a simplification to
+be improved on later; it is the correct trade, confirmed by measurement. The
+related decision to derive the master key once and cache per key (§3.2) is what
+allows the store to use the OWASP-recommended 600 000 PBKDF2 iterations while
+still serving messages at 3 200 per second — a factor of about 21 000 cheaper
+per message than deriving on every call.
 
 Finally, the two modules interact in a way that is worth recording: because the
 workers fetch the key through a callable that is evaluated per message, key
