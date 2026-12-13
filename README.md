@@ -19,10 +19,18 @@ A Python suite that secures communication with AES, RSA, SHA-256, password-based
 Every module is implemented by its owner against the signatures in
 `INTERFACES.md`, and all four branches are merged into `main`.
 
+## Requirements
+
+**Python 3.14.** The version is pinned in `.python-version`, so `uv` and `pyenv`
+pick it up automatically.
+
 ## Quick start
 
 ```bash
+python3.14 -m venv .venv                  # or: uv venv --python 3.14
+source .venv/bin/activate
 pip install -r requirements.txt
+
 python -m pytest -q          # run the tests
 python main.py demo          # self-contained walkthrough
 python main.py server        # terminal 1: run the service
@@ -45,6 +53,7 @@ Run commands from the project root.
 ```
 main.py                         demo / server / client
 demo_member5.py                 concurrent messaging + key storage demo
+.python-version                 pinned interpreter (3.14)
 config/settings.py              shared constants
 src/communication/              message_handler.py, secure_channel.py,
                                 secure_sender.py, secure_receiver.py
