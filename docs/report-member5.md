@@ -385,10 +385,18 @@ interpreters:
 | **Python 3.14.6 free-threaded** | **off** | **10 273 ops/s** | **7 325 msg/s** | **1.43×** |
 
 *AES-EAX encrypt only* is one thread encrypting 2 000 messages. *Full pipeline*
-is the production two-worker pipeline doing the same work end to end. *Pipeline
-÷ serial* compares the measured pipeline against 2× the single-threaded crypto
-time, which is what the pipeline would cost if it were forced to run entirely
+is the production two-worker pipeline doing the same work end to end, with the
+2 000 messages submitted sequentially from one producer. *Pipeline ÷ serial*
+compares the measured pipeline against 2× the single-threaded crypto time,
+which is what the pipeline would cost if it were forced to run entirely
 serially.
+
+> These pipeline figures are not expected to match §4.1 exactly, and should not
+> be compared against it. §4.1 measures eight producers submitting 250 messages
+> each and reports a median of five runs; this table measures one producer
+> submitting 2 000 messages and reports a median of three. The difference
+> between the two setups is within normal run-to-run variation, and the argument
+> here depends only on the *ratio* within each row, which is unaffected.
 
 The result is unambiguous:
 
