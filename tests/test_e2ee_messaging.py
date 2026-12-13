@@ -1,9 +1,18 @@
 """End-to-end encrypted messaging: the server authenticates and routes,
 but cannot decrypt message content sealed to the recipient's RSA key.
 """
+import getpass
+import io
+import queue
+import re
+import sys
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
+
+import main as cli
 
 from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import UserAuth
@@ -351,3 +360,84 @@ def test_threaded_client_e2ee_roundtrip(service, identities):
         assert [m.text for m in bob.receive_encrypted()] == ["threaded secret"]
     finally:
         _close(bob, alice)
+
+
+# ----------------------------- interactive clients -----------------------------
+class _Capture(io.TextIOBase):
+    """Thread-safe stdout stand-in for driving two run_client threads."""
+
+    def __init__(self):
+        self._parts = []
+        self._lock = threading.Lock()
+
+    def write(self, text):
+        with self._lock:
+            self._parts.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def text(self):
+        with self._lock:
+            return "".join(self._parts)
+
+
+def _wait_for(predicate, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_two_interactive_clients_exchange_e2ee_message(service, monkeypatch):
+    """Drive two `main.py client` sessions: trust fingerprints, /send, /inbox."""
+    server, host, port, pin = service
+    monkeypatch.setattr(cli.settings, "SERVER_PIN_FILE", pin)
+
+    capture = _Capture()
+    monkeypatch.setattr(sys, "stdout", capture)
+    queues = {"alice": queue.Queue(), "bob": queue.Queue()}
+
+    def fake_input(prompt=""):
+        return queues[threading.current_thread().name].get(timeout=20)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": PASSWORD)
+
+    args = SimpleNamespace(host=host, port=port)
+    threads = {}
+    try:
+        for name in ("bob", "alice"):          # bob first, so his fingerprint is known
+            thread = threading.Thread(
+                target=cli.run_client, args=(args,), name=name, daemon=True)
+            thread.start()
+            threads[name] = thread
+            for line in ("r", name, "l", name):
+                queues[name].put(line)
+            expected = len(threads)
+            assert _wait_for(
+                lambda: len(re.findall(r"Your E2EE fingerprint: ([0-9a-f]{64})",
+                                       capture.text())) >= expected), capture.text()
+
+        assert _wait_for(
+            lambda: len(re.findall(r"Your E2EE fingerprint: ([0-9a-f]{64})", capture.text())) >= 2)
+        bob_fingerprint, alice_fingerprint = re.findall(
+            r"Your E2EE fingerprint: ([0-9a-f]{64})", capture.text())[:2]
+
+        queues["bob"].put(f"/trust alice {alice_fingerprint}")
+        queues["alice"].put(f"/trust bob {bob_fingerprint}")
+        queues["alice"].put("/send bob hello via interactive clients")
+        assert _wait_for(lambda: server.inbox.count("bob") == 1), capture.text()
+
+        queues["bob"].put("/inbox")
+        assert _wait_for(lambda: "[alice] hello via interactive clients" in capture.text()), capture.text()
+    finally:
+        for name, q in queues.items():
+            q.put("/quit")
+        for thread in threads.values():
+            thread.join(timeout=10)
+
+    assert all(not t.is_alive() for t in threads.values())

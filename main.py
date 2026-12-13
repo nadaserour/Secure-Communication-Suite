@@ -19,7 +19,7 @@ from src.authentication.user_auth import UserAuth
 from src.communication.message_handler import MessageError, build_message, open_message
 from src.communication.pipeline_client import ThreadedSecureClient
 from src.communication.secure_channel import ChannelError, SecureClient, SecureServer, fingerprint
-from src.communication.secure_messaging import ClientIdentity
+from src.communication.secure_messaging import ClientIdentity, MessagingError
 from src.cryptography import asymmetric
 from src.key_management import key_storage
 from src.utils.serialization import b64d, b64e, loads, dumps
@@ -74,6 +74,22 @@ def run_server(args):
         print("\nbye")
 
 
+def _ensure_client_identity(client, username):
+    """Give this interactive client an E2EE identity for `username` (once).
+
+    The identity is ephemeral to this process in this focused implementation:
+    keep both clients open while messaging, and exchange fingerprints
+    out-of-band (the `/trust` command) before sending.
+    """
+    identity = getattr(client, "identity", None)
+    if identity is not None and isinstance(username, str) \
+            and identity.username == username.lower():
+        return identity
+    identity = ClientIdentity.generate(username)
+    client.set_identity(identity)
+    return identity
+
+
 def run_client(args, client_class=SecureClient):
     client = client_class(args.host, args.port, pin_path=settings.SERVER_PIN_FILE)
     try:
@@ -84,17 +100,60 @@ def run_client(args, client_class=SecureClient):
                 return
             if choice in ("r", "l"):
                 user, pw = input("username: "), getpass.getpass("password: ")
-                resp = client.register(user, pw) if choice == "r" else client.login(user, pw)
+                try:
+                    _ensure_client_identity(client, user)
+                    resp = client.register(user, pw) if choice == "r" else client.login(user, pw)
+                except (ChannelError, MessagingError, ValueError) as exc:
+                    print("Error:", exc)
+                    continue
                 print(resp)
                 if choice == "l" and resp.get("ok"):
                     break
-        print("Logged in. Type text to echo securely, /whoami, or /quit.")
+        print("Logged in. Commands:")
+        print("  /send <username> <message>   end-to-end encrypted (server cannot read it)")
+        print("  /inbox                       fetch and decrypt your E2EE mail")
+        print("  /trust <username> <fingerprint>  pin a peer's E2EE fingerprint (required before /send)")
+        print("  /whoami, /fingerprint, /quit       plain text echoes via the server")
+        identity = getattr(client, "identity", None)
+        if identity is not None:
+            print("Your E2EE fingerprint:", identity.fingerprint)
+            print("(identity lives only in this process — keep both clients open.)")
         while True:
             line = input("> ")
-            if line == "/quit":
-                print(client.logout())
-                return
-            print(client.whoami() if line == "/whoami" else client.echo(line))
+            command = line.strip()
+            try:
+                if command == "/quit":
+                    print(client.logout())
+                    return
+                if command == "/whoami":
+                    print(client.whoami())
+                elif command == "/fingerprint":
+                    current = getattr(client, "identity", None)
+                    print(current.fingerprint if current is not None else "no E2EE identity")
+                elif command.startswith("/trust"):
+                    parts = command.split()
+                    if len(parts) != 3:
+                        print("Usage: /trust <username> <64-hex fingerprint>")
+                    else:
+                        pinned = client.trust_peer_fingerprint(parts[1], parts[2])
+                        print(f"Trusted {parts[1].lower()}: {pinned}")
+                elif command.startswith("/send"):
+                    parts = command.split(maxsplit=2)
+                    if len(parts) != 3:
+                        print("Usage: /send <username> <message>")
+                    else:
+                        resp = client.send_encrypted(parts[1], parts[2])
+                        print(f"Sent to {parts[1].lower()} (message_id={resp.get('message_id')})")
+                elif command == "/inbox":
+                    messages = client.receive_encrypted()
+                    if not messages:
+                        print("No messages.")
+                    for message in messages:
+                        print(f"[{message.sender}] {message.text}")
+                else:
+                    print(client.echo(line))
+            except (ChannelError, MessagingError, ValueError) as exc:
+                print("Error:", exc)
     except (ChannelError, ConnectionError, OSError) as exc:
         print("Error:", exc)
     finally:

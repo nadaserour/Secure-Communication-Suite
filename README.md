@@ -14,7 +14,7 @@ A Python suite that secures communication with AES, RSA, SHA-256, password-based
 | SHA-256, password hashing | Member 3 | Done |
 | Key storage, threaded workers | Member 5 | Done, 102 tests |
 
-**254 tests pass, with no skips.**
+**255 tests pass, with no skips.**
 
 Every module is implemented by its owner against the signatures in
 `INTERFACES.md`, and all four branches are merged into `main`.
@@ -44,6 +44,22 @@ python main.py threaded      # terminal 2: same client, crypto on worker threads
 python demo_member5.py       # concurrent messaging + key storage demo
 ```
 Run commands from the project root.
+
+**Two interactive end-to-end clients.** Start the server (terminal 1), then run
+`python main.py client` in terminal 2 as `alice` and terminal 3 as `bob`
+(`r` to register, then `l` to log in). Each client prints its E2EE fingerprint.
+Exchange them out-of-band (read them to each other) and pin each other's:
+
+```text
+# alice's terminal                 # bob's terminal
+/trust bob <bob's fingerprint>     /trust alice <alice's fingerprint>
+/send bob Meet at 10:00            /inbox
+```
+
+`bob` then sees `[alice] Meet at 10:00`. Plain text still goes through `echo`
+(server-readable); only `/send` is end-to-end. Interactive identities live only
+in each client process, so keep both terminals open and re-exchange
+fingerprints if a client restarts.
 
 ### Optional: the free-threaded build
 
