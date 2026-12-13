@@ -14,5 +14,4 @@ data/
 *.synctex.gz
 *.bbl
 *.blg
-report/report.pdf
 report/report-docx.tex
