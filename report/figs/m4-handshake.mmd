@@ -1,0 +1,15 @@
+sequenceDiagram
+    autonumber
+    participant C as SecureClient
+    participant S as SecureServer
+    C->>S: hello
+    S-->>C: server_hello with RSA public key
+    Note over C: pin the key on first use (TOFU), compare fingerprint later
+    C->>S: key_exchange - session key wrapped with OAEP
+    Note over C,S: every later frame is a session-mode envelope<br/>counter, timestamp, EAX tag, signed replies
+    loop register, login, whoami, echo
+        C->>S: encrypted request, counter n
+        S-->>C: signed encrypted reply, counter n
+    end
+    C->>S: logout
+    S-->>C: close=true, then the connection closes

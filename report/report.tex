@@ -146,6 +146,19 @@ encrypt(key, plaintext, associated_data=None) -> (nonce, ciphertext, tag)
 decrypt(key, nonce, ciphertext, tag, associated_data=None) -> plaintext
 \end{verbatim}
 
+Figure~\ref{fig:m1-flow} shows the two paths. The discipline is structural:
+there is no code path through this module that reuses a cipher object or a
+nonce, which is objective O2 met by construction rather than by convention.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.94\textwidth]{figs/m1-flow.pdf}
+\caption{The encrypt and decrypt paths. A fresh cipher object and a fresh
+nonce are created inside every call; decryption verifies the tag before any
+plaintext is released.}
+\label{fig:m1-flow}
+\end{figure}
+
 Every call validates its inputs before touching the cipher: the key must be
 16, 24 or 32 bytes; plaintext, ciphertext, nonce, tag and associated data
 must be bytes-like; on decryption the nonce must be at least 8 bytes and the
@@ -327,7 +340,16 @@ OAEP unwrap (private-key operation) & 13.2 ms & 76/s \\
 \end{tabular}
 \end{center}
 
-The 65-fold asymmetry between public- and private-key operations is the
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figs/m2_costs.pdf}
+\caption{RSA-2048 operation costs (measured, Chapter 2 results). Private-key
+operations (sign, unwrap) are $\approx$65$\times$ slower than public-key
+operations (verify, wrap) --- the asymmetry that dominates channel latency.}
+\label{fig:m2-costs}
+\end{figure}
+
+Figure~\ref{fig:m2-costs} plots the same numbers. The 65-fold asymmetry between public- and private-key operations is the
 single most consequential number in this chapter: it is why the server ---
 which signs every reply --- dominates the channel's round-trip latency
 ($\approx$15 ms observed end to end in Chapter 5's threaded-client test),
@@ -431,6 +453,18 @@ existing accounts. Three robustness decisions deserve emphasis:
     password typed on different systems (different Unicode normalisation)
     derives the same key instead of mysteriously failing to match.
 \end{itemize}
+
+Figure~\ref{fig:m3-password} summarises the asymmetry: strict in, lenient out.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{figs/m3-password.pdf}
+\caption{Password enrolment (strict) versus verification (lenient). The
+iteration cap stops a tampered record from turning login into a denial of
+service; verification returns \texttt{False} for every malformed record and
+never raises.}
+\label{fig:m3-password}
+\end{figure}
 
 \section{4. Results}
 
@@ -547,6 +581,17 @@ is echoed back, by design. The server's RSA identity is loaded from Member
 5's encrypted store at startup (Chapter 5, Section 3.1), so the pinned
 fingerprint survives restarts; \texttt{--ephemeral} restores per-start keys
 for throwaway runs.
+
+Figure~\ref{fig:m4-handshake} shows the exchange.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.74\textwidth]{figs/m4-handshake.pdf}
+\caption{Channel handshake and request flow. The session key never crosses
+the wire in the clear; from step 4 on, every frame is a session-mode
+envelope with strict per-direction counters.}
+\label{fig:m4-handshake}
+\end{figure}
 
 \subsection{3.3 Authentication and sessions}
 

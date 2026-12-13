@@ -1,0 +1,14 @@
+flowchart TD
+    subgraph ENC["encrypt"]
+        A["validate key and inputs"] --> B["fresh 16-byte nonce"]
+        B --> C["new AES-EAX cipher object"]
+        C --> D["absorb associated data"]
+        D --> E["encrypt_and_digest"]
+        E --> F["return nonce, ciphertext, tag"]
+    end
+    subgraph DEC["decrypt"]
+        G["validate lengths: nonce at least 8 B, tag exactly 16 B"] --> H["new AES-EAX cipher object"]
+        H --> I["decrypt_and_verify"]
+        I -->|tag fails| J["DecryptionError"]
+        I -->|tag ok| K["plaintext"]
+    end
