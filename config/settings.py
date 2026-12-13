@@ -19,6 +19,7 @@ SESSION_MAX_LIFETIME_S = 3600
 # --- messages / network ---
 MAX_FRAME_BYTES = 1_048_576     # largest frame accepted from the network
 MAX_MESSAGE_CHARS = 4096        # largest user text accepted by the service
+MAX_INBOX_PER_USER = 1000       # pending opaque E2EE envelopes kept per recipient
 MAX_CLOCK_SKEW_S = 300          # reject messages older/newer than this
 CONNECTION_TIMEOUT_S = 300
 DEFAULT_HOST = "127.0.0.1"

@@ -12,21 +12,42 @@ Handshake (all frames are length-prefixed):
 
 Requests (inside the encrypted envelope): register, login, whoami, echo, logout.
 Anything that fails verification just closes the connection (nothing is echoed back).
+
+End-to-end encrypted messaging adds a nested layer: a ``send`` request
+carries an opaque hybrid envelope (see secure_messaging.py) that the
+server authenticates and routes into the recipient's mailbox without
+being able to decrypt it. ``echo`` remains the demonstration of the
+server-readable transport channel; ``send``/``inbox``/``public_key``
+demonstrate content the server cannot read.
 """
 import os
 import socket
 import socketserver
 import threading
+import time
 from typing import Optional
 
 from config import settings
 from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import AccountLocked, AuthError, RegistrationError, UserAuth
-from src.communication.message_handler import MessageError, build_message, open_message
+from src.communication.message_handler import MessageError, build_message, inspect_envelope, open_message
+from src.communication.secure_messaging import (
+    ClientIdentity,
+    DuplicateEnvelope,
+    InboxFull,
+    MessagingError,
+    OpaqueInbox,
+    PeerTrustStore,
+    PublicKeyDirectory,
+    ReceivedMessage,
+    ReplayGuard,
+    fingerprint_of,
+    normalize_public_pem,
+)
 from src.cryptography import asymmetric, hashing
 from src.key_management import key_exchange, key_generator
 from src.utils.serialization import b64d, b64e, dumps, loads, recv_frame, send_frame
-from src.utils.validators import ValidationError, validate_text
+from src.utils.validators import ValidationError, validate_text, validate_username
 
 CLIENT, SERVER = "client", "server"
 
@@ -81,8 +102,15 @@ class _TCPServer(socketserver.ThreadingTCPServer):
 class SecureServer:
     def __init__(self, auth: UserAuth, sessions: SessionManager,
                  host: str = settings.DEFAULT_HOST, port: int = 0,
-                 private_pem: Optional[bytes] = None, public_pem: Optional[bytes] = None):
+                 private_pem: Optional[bytes] = None, public_pem: Optional[bytes] = None,
+                 directory: Optional[PublicKeyDirectory] = None,
+                 inbox: Optional[OpaqueInbox] = None):
         self.auth, self.sessions = auth, sessions
+        # End-to-end layer: public-key directory + opaque mailbox. Both
+        # are in-memory for this focused demo; the server never holds a
+        # user's private key, so it cannot read routed envelopes.
+        self.directory = directory if directory is not None else PublicKeyDirectory()
+        self.inbox = inbox if inbox is not None else OpaqueInbox()
         if private_pem is None:
             private_pem, public_pem = asymmetric.generate_rsa_keypair(settings.RSA_BITS)
         self.private_pem, self.public_pem = private_pem, public_pem
@@ -106,15 +134,63 @@ class SecureServer:
         self._srv.shutdown()
         self._srv.server_close()
 
+    @staticmethod
+    def _normalized_public_key(value):
+        """Canonical PEM bytes for a client-supplied public key, or None if absent/invalid."""
+        if value is None:
+            return None
+        try:
+            return normalize_public_pem(value)
+        except (ValueError, TypeError):
+            return None
+
+    def _bind_public_key(self, username, normalized) -> bool:
+        """Bind a validated public key to a user. False if a different key is already bound."""
+        if normalized is None:
+            return True
+        try:
+            self.directory.publish(username, normalized)
+        except (MessagingError, ValidationError, ValueError):
+            return False
+        return True
+
     def dispatch(self, req: dict, token):
         """Handle one decrypted request. Returns (response_dict, token_for_this_connection)."""
         action = req.get("action")
         try:
             if action == "register":
-                self.auth.register(req.get("username"), req.get("password"))
+                supplied = req.get("public_key")
+                normalized = self._normalized_public_key(supplied)
+                if supplied is not None and normalized is None:
+                    return {"ok": False, "error": "invalid public key"}, token
+                username = req.get("username")
+                if normalized is not None and isinstance(username, str):
+                    existing = self.directory.get(username)
+                    if existing is not None and existing != normalized:
+                        return {"ok": False,
+                                "error": "public key already registered for this user"}, token
+                self.auth.register(username, req.get("password"))
+                if normalized is not None and not self._bind_public_key(username, normalized):
+                    return {"ok": False,
+                            "error": "public key already registered for this user"}, token
                 return {"ok": True}, token
             if action == "login":
+                supplied = req.get("public_key")
+                normalized = self._normalized_public_key(supplied)
+                if supplied is not None and normalized is None:
+                    return {"ok": False, "error": "invalid public key"}, token
                 new_token = self.auth.login(req.get("username"), req.get("password"))
+                if normalized is not None:
+                    user = self.sessions.validate(new_token)
+                    existing = self.directory.get(user) if user else None
+                    if existing is not None and existing != normalized:
+                        self.sessions.invalidate(new_token)
+                        return {"ok": False,
+                                "error": "public key does not match registered key"}, token
+                    if not self._bind_public_key(user, normalized):
+                        self.sessions.invalidate(new_token)
+                        return {"ok": False,
+                                "error": "public key does not match registered key"}, token
                 return {"ok": True, "token": new_token}, new_token
 
             user = self.sessions.validate(req.get("token"))
@@ -122,6 +198,23 @@ class SecureServer:
                 return {"ok": False, "error": "session invalid or expired"}, token
             if action == "whoami":
                 return {"ok": True, "user": user}, token
+            if action == "public_key":
+                target_raw = req.get("username")
+                try:
+                    target = validate_username(target_raw).lower()
+                except ValidationError:
+                    return {"ok": False, "error": "unknown recipient"}, token
+                pem = self.directory.get(target)
+                if pem is None:
+                    return {"ok": False, "error": "unknown recipient"}, token
+                return {"ok": True, "username": target,
+                        "public_key": pem.decode("utf-8"),
+                        "fingerprint": fingerprint_of(pem)}, token
+            if action == "send":
+                return self._dispatch_send(req, user), token
+            if action == "inbox":
+                messages = [record.to_wire() for record in self.inbox.drain(user)]
+                return {"ok": True, "messages": messages}, token
             if action == "echo":
                 text = validate_text(req.get("text"))
                 return {"ok": True, "echo": text,
@@ -133,6 +226,51 @@ class SecureServer:
         except (RegistrationError, AccountLocked, AuthError, ValidationError) as exc:
             return {"ok": False, "error": str(exc)}, token
 
+    def _dispatch_send(self, req: dict, sender_user: str) -> dict:
+        """Route one opaque E2EE envelope to its recipient's mailbox.
+
+        The server authenticates the sender (session), verifies the
+        envelope signature against the sender's registered public key,
+        and checks freshness/replay—then stores ciphertext it cannot
+        decrypt. The recipient's private key never reaches the server.
+        """
+        try:
+            recipient = validate_username(req.get("to")).lower()
+        except ValidationError:
+            return {"ok": False, "error": "unknown recipient"}
+        if not self.auth.has_user(recipient):
+            return {"ok": False, "error": "unknown recipient"}
+        sender_public = self.directory.get(sender_user)
+        if sender_public is None:
+            return {"ok": False, "error": "sender has no registered public key"}
+        encoded = req.get("envelope")
+        if not isinstance(encoded, str):
+            return {"ok": False, "error": "invalid envelope"}
+        try:
+            envelope = b64d(encoded)
+            header = inspect_envelope(envelope, sender_public_pem=sender_public)
+        except (MessageError, ValueError, TypeError):
+            return {"ok": False, "error": "invalid envelope"}
+        if header.sender != sender_user:
+            return {"ok": False, "error": "envelope sender does not match authenticated user"}
+        if header.wrapped_key_len == 0:
+            # Session-mode envelopes can be opened with the channel key,
+            # which the server holds. E2EE requires recipient wrapping.
+            return {"ok": False, "error": "invalid envelope"}
+        if abs(time.time() - header.timestamp) > settings.MAX_CLOCK_SKEW_S:
+            return {"ok": False, "error": "envelope expired"}
+        try:
+            record = self.inbox.append(
+                recipient, envelope, sender=header.sender,
+                counter=header.counter, timestamp=header.timestamp)
+        except DuplicateEnvelope:
+            return {"ok": False, "error": "duplicate or replayed envelope"}
+        except InboxFull:
+            return {"ok": False, "error": "recipient mailbox full"}
+        except MessagingError:
+            return {"ok": False, "error": "invalid envelope"}
+        return {"ok": True, "message_id": record.message_id, "recipient": recipient}
+
 
 # ======================================================================= client
 class ChannelError(Exception):
@@ -143,10 +281,18 @@ class SecureClient:
     def __init__(self, host: str, port: int, pin_path: Optional[str] = None, timeout: float = 15):
         self.host, self.port, self.pin_path, self.timeout = host, port, pin_path, timeout
         self.token = None
+        self.username = None
         self._sock = None
         self._key = None
         self._server_pub = None
         self._send_counter = self._recv_counter = 0
+        # End-to-end layer (client-side only; the private key never
+        # leaves this object): identity, pinned peer fingerprints,
+        # a monotonic send counter, and replay state for received mail.
+        self._identity: Optional[ClientIdentity] = None
+        self._trust = PeerTrustStore()
+        self._e2ee_send_counter = 0
+        self._replay_guard = ReplayGuard()
 
     def connect(self) -> str:
         """Open the channel. Returns the server key fingerprint."""
@@ -196,12 +342,38 @@ class SecureClient:
         return loads(msg.plaintext)
 
     # convenience wrappers -------------------------------------------------
-    def register(self, username, password) -> dict:
-        return self.request({"action": "register", "username": username, "password": password})
+    def _key_for_registration(self, username, public_key):
+        """Pick the public key to publish: explicit argument wins, else this client's identity."""
+        if public_key is not None:
+            return public_key
+        if (self._identity is not None and isinstance(username, str)
+                and username.lower() == self._identity.username):
+            return self._identity.public_pem
+        return None
 
-    def login(self, username, password) -> dict:
-        resp = self.request({"action": "login", "username": username, "password": password})
+    @staticmethod
+    def _encode_public_key(public_key) -> str:
+        try:
+            pem = normalize_public_pem(public_key)
+        except (ValueError, TypeError) as exc:
+            raise ChannelError("invalid public key") from exc
+        return pem.decode("utf-8")
+
+    def register(self, username, password, public_key=None) -> dict:
+        body = {"action": "register", "username": username, "password": password}
+        chosen = self._key_for_registration(username, public_key)
+        if chosen is not None:
+            body["public_key"] = self._encode_public_key(chosen)
+        return self.request(body)
+
+    def login(self, username, password, public_key=None) -> dict:
+        body = {"action": "login", "username": username, "password": password}
+        chosen = self._key_for_registration(username, public_key)
+        if chosen is not None:
+            body["public_key"] = self._encode_public_key(chosen)
+        resp = self.request(body)
         self.token = resp.get("token") if resp.get("ok") else None
+        self.username = username.lower() if (resp.get("ok") and isinstance(username, str)) else None
         return resp
 
     def whoami(self) -> dict:
@@ -210,9 +382,126 @@ class SecureClient:
     def echo(self, text) -> dict:
         return self.request({"action": "echo", "text": text})
 
+    # end-to-end encrypted messaging ---------------------------------------
+    @property
+    def identity(self) -> Optional[ClientIdentity]:
+        return self._identity
+
+    def set_identity(self, identity: ClientIdentity) -> None:
+        """Attach the local E2EE identity. Its private key is never sent anywhere."""
+        if not isinstance(identity, ClientIdentity):
+            raise ChannelError("set_identity needs a ClientIdentity")
+        self._identity = identity
+
+    def trust_peer(self, username: str, public_pem) -> str:
+        """Pin a peer's expected public key. Returns its fingerprint."""
+        return self._trust.pin(username, public_pem)
+
+    def trust_peer_fingerprint(self, username: str, fingerprint: str) -> str:
+        return self._trust.pin_fingerprint(username, fingerprint)
+
+    def _require_e2ee_ready(self, action: str) -> ClientIdentity:
+        if self._identity is None:
+            raise ChannelError(f"set an identity before {action}")
+        if self.token is None or self.username is None:
+            raise ChannelError(f"log in before {action}")
+        if self.username != self._identity.username:
+            raise ChannelError("identity does not match the logged-in user")
+        return self._identity
+
+    def fetch_peer_key(self, username: str) -> bytes:
+        """Fetch a peer's public key from the server and verify it against the local pin.
+
+        Fails closed: with no pin, or a pin that no longer matches,
+        the fetched key is refused. The server therefore cannot
+        substitute its own key for a peer's.
+        """
+        try:
+            target = validate_username(username).lower()
+        except ValidationError as exc:
+            raise ChannelError("invalid recipient") from exc
+        resp = self.request({"action": "public_key", "username": target})
+        if not resp.get("ok"):
+            raise ChannelError(resp.get("error", "unknown recipient"))
+        try:
+            return self._trust.require(target, resp.get("public_key"))
+        except MessagingError as exc:
+            raise ChannelError(str(exc)) from exc
+
+    def send_encrypted(self, recipient: str, text: str) -> dict:
+        """Send `text` end-to-end encrypted to `recipient`.
+
+        The message is sealed with a fresh AES key wrapped to the
+        recipient's pinned public key and signed with this client's
+        private key, then handed to the server as opaque ciphertext.
+        The server authenticates the sender but cannot read the text.
+        """
+        identity = self._require_e2ee_ready("sending")
+        payload = validate_text(text)
+        try:
+            target = validate_username(recipient).lower()
+        except ValidationError as exc:
+            raise ChannelError("invalid recipient") from exc
+        peer_public = self.fetch_peer_key(target)
+        counter = self._e2ee_send_counter
+        self._e2ee_send_counter += 1
+        envelope = build_message(
+            payload.encode("utf-8"), sender=identity.username, counter=counter,
+            recipient_public_pem=peer_public, sender_private_pem=identity.private_pem)
+        resp = self.request({"action": "send", "to": target, "envelope": b64e(envelope)})
+        if not resp.get("ok"):
+            raise ChannelError(resp.get("error", "send failed"))
+        return resp
+
+    def receive_encrypted(self) -> list:
+        """Fetch this user's mailbox and decrypt every envelope locally.
+
+        Returns ``ReceivedMessage`` objects in mailbox (FIFO) order.
+        Each sender's key is fetched and checked against its pin
+        before use, and replayed envelopes are rejected.
+        """
+        identity = self._require_e2ee_ready("receiving")
+        resp = self.request({"action": "inbox"})
+        if not resp.get("ok"):
+            raise ChannelError(resp.get("error", "inbox fetch failed"))
+        received = []
+        for item in resp.get("messages", []):
+            try:
+                envelope = b64d(item.get("envelope"))
+            except (ValueError, TypeError) as exc:
+                raise ChannelError("invalid envelope from server") from exc
+            try:
+                header = inspect_envelope(envelope)
+            except MessageError as exc:
+                raise ChannelError(f"invalid envelope from server: {exc}") from exc
+            claimed = item.get("sender")
+            if claimed is not None and claimed != header.sender:
+                raise ChannelError("server metadata does not match signed sender")
+            if header.sender == identity.username:
+                sender_public = identity.public_pem
+            else:
+                sender_public = self.fetch_peer_key(header.sender)
+            self._replay_guard.check(header.sender, header.counter, envelope)
+            try:
+                msg = open_message(
+                    envelope, expected_sender=header.sender,
+                    recipient_private_pem=identity.private_pem,
+                    sender_public_pem=sender_public, check_freshness=False)
+            except MessageError as exc:
+                raise ChannelError(f"secure channel failure: {exc}") from exc
+            try:
+                msg.plaintext.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ChannelError("message is not valid text") from exc
+            self._replay_guard.record(header.sender, header.counter, envelope)
+            received.append(ReceivedMessage(
+                msg.sender, msg.counter, msg.timestamp, msg.plaintext))
+        return received
+
     def logout(self) -> dict:
         resp = self.request({"action": "logout"})
         self.token = None
+        self.username = None
         return resp
 
     def close(self):

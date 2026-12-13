@@ -104,3 +104,10 @@ class UserAuth:
 
     def logout(self, token) -> bool:
         return self._sessions.invalidate(token)
+
+    def has_user(self, username) -> bool:
+        """True if `username` is registered. Never exposes the stored hash."""
+        if not isinstance(username, str):
+            return False
+        with self._lock:
+            return username.lower() in self._users

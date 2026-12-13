@@ -54,14 +54,28 @@ Suggested API: `save_private_key(name, private_pem, passphrase)` / `load_private
 build_message(plaintext, *, sender, counter=0, session_key=None, recipient_public_pem=None,
               sender_private_pem=None) -> bytes
 open_message(data, *, expected_sender=None, session_key=None, recipient_private_pem=None,
-             sender_public_pem=None, expected_counter=None) -> Message(plaintext, sender, counter, timestamp)
-             # raises MessageError for ANY failure
+             sender_public_pem=None, expected_counter=None, check_freshness=True) -> Message(...)
+             # raises MessageError for ANY failure; check_freshness=False is for stored E2EE mail
+inspect_envelope(data, *, sender_public_pem=None) -> EnvelopeHeader(sender, counter, timestamp,
+             wrapped_key_len, has_signature)   # header only, no decryption; signature required if key given
 # src/authentication/user_auth.py
-UserAuth(sessions, store_path=None).register(u, p) / .login(u, p) -> token / .logout(token)
+UserAuth(sessions, store_path=None).register(u, p) / .login(u, p) -> token / .logout(token) / .has_user(u)
 # src/authentication/session_manager.py
 SessionManager().create(u) -> token / .validate(token) -> username | None / .invalidate(token)
 # src/communication/secure_channel.py
 SecureServer(auth, sessions, host, port).start()      SecureClient(host, port, pin_path).connect()
+SecureClient.register(u, p, public_key=None)          # publishes the E2EE public key if given / identity set
+SecureClient.set_identity(ClientIdentity)             # local E2EE identity; private key never sent
+SecureClient.trust_peer(username, public_pem)         # pin expected peer fingerprint (fails closed)
+SecureClient.send_encrypted(recipient, text) -> dict  # inner hybrid envelope, opaque to the server
+SecureClient.receive_encrypted() -> [ReceivedMessage] # decrypts mailbox envelopes locally
+# src/communication/secure_messaging.py
+ClientIdentity.generate(username) / .from_private_key(username, pem)   # .username/.private_pem/.public_pem/.fingerprint
+PublicKeyDirectory.publish(username, pem) / .get(username)             # server-side, immutable binding
+PeerTrustStore.pin(username, pem) / .require(username, pem)            # client-side fingerprint pins
+OpaqueInbox.append(...) / .drain(user) / .peek(user)                   # server mailbox of ciphertext only
+build_e2ee_envelope(identity, recipient_pem, text, *, counter) / open_e2ee_envelope(...)
+ReplayGuard.check/record(sender, counter, envelope)                    # stored-message replay defense
 ```
 
 ## Message envelope (JSON, binary fields base64)
@@ -76,6 +90,23 @@ SecureServer(auth, sessions, host, port).start()      SecureClient(host, port, p
 3. client -> `{"type":"key_exchange","wrapped_key":RSA-OAEP(AES session key)}`
 4. every later frame is a session-mode envelope; client sender=`client`, server sender=`server` (signed);
    strict per-direction counters; requests: register, login, whoami, echo, logout.
+
+## End-to-end encrypted messaging (nested inside the secure channel)
+```
+register (optional "public_key" PEM)  -> server binds it to the username, immutably; private key never sent
+{"action":"public_key","username":u}  -> {"public_key":PEM,"fingerprint":hex}   (client verifies its local pin)
+{"action":"send","to":u,"envelope":base64(inner hybrid envelope)}
+{"action":"inbox"}                    -> {"messages":[{id,sender,recipient,counter,timestamp,envelope}, ...]}
+```
+* The inner envelope is `build_message(..., sender=<username>, recipient_public_pem=<recipient>,
+  sender_private_pem=<sender identity>)`: fresh AES key wrapped to the recipient, RSA-PSS signed.
+* The server derives the sender from the session token, verifies the inner signature against the
+  sender's registered public key, rejects session-mode (unwrapped) and replayed/expired envelopes,
+  and stores only ciphertext. It cannot decrypt content: it does not hold the recipient private key.
+* The recipient fetches its mailbox over its own session channel, verifies each envelope against the
+  pinned sender key, unwraps/decrypts locally, and rejects counter/hash replays. Retrieval may be
+  delayed, so freshness is checked at submission, not at retrieval.
+* `echo` is *not* end-to-end: it demonstrates the server-readable transport channel.
 
 ## Files marked STUB 
 `src/cryptography/symmetric.py`, `asymmetric.py`, `hashing.py`,

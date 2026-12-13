@@ -37,6 +37,23 @@ class Message(NamedTuple):
     timestamp: int
 
 
+class EnvelopeHeader(NamedTuple):
+    """Authenticated header fields of an envelope, readable without decryption.
+
+    The sender/counter/timestamp are EAX associated data and—when the
+    envelope is signed—covered by the RSA-PSS signature, so a relay that
+    verifies the signature can trust these fields without being able to
+    read the ciphertext. ``wrapped_key_len`` is 0 in session mode and
+    non-zero in hybrid (recipient-key) mode.
+    """
+
+    sender: str
+    counter: int
+    timestamp: int
+    wrapped_key_len: int
+    has_signature: bool
+
+
 def _aad(sender: str, counter: int, ts: int) -> bytes:
     return dumps({"v": VERSION, "sender": sender, "counter": counter, "ts": ts})
 
@@ -44,6 +61,48 @@ def _aad(sender: str, counter: int, ts: int) -> bytes:
 def _signed_bytes(*parts: bytes) -> bytes:
     """Length-prefix every part so field boundaries cannot be shifted."""
     return b"".join(len(p).to_bytes(4, "big") + p for p in parts)
+
+
+def _parse_envelope(data: bytes):
+    """Decode and structurally validate an envelope.
+
+    Raises MessageError on any failure. Returns
+    ``(sender, counter, ts, wrapped, nonce, tag, ciphertext, signature, aad)``.
+    """
+    try:
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError("envelope must be bytes")
+        if len(data) > settings.MAX_FRAME_BYTES:
+            raise ValueError("too large")
+        env = loads(bytes(data))
+        if env.get("v") != VERSION or any(f not in env for f in _FIELDS):
+            raise ValueError("bad envelope")
+        sender, counter, ts = env["sender"], env["counter"], env["ts"]
+        if not isinstance(sender, str) or type(counter) is not int or type(ts) is not int:
+            raise ValueError("bad header")
+        wrapped, nonce = b64d(env["wrapped_key"]), b64d(env["nonce"])
+        tag, ciphertext, signature = b64d(env["tag"]), b64d(env["ciphertext"]), b64d(env["signature"])
+    except (ValueError, TypeError) as exc:
+        raise MessageError("invalid message") from exc
+    return sender, counter, ts, wrapped, nonce, tag, ciphertext, signature, _aad(sender, counter, ts)
+
+
+def inspect_envelope(data: bytes, *, sender_public_pem: Optional[bytes] = None) -> EnvelopeHeader:
+    """Return the envelope header without decrypting it.
+
+    If ``sender_public_pem`` is given, a valid RSA-PSS signature over the
+    header and ciphertext fields is REQUIRED, so the returned header is
+    authenticated. This is what lets a relay (the server) confirm *who*
+    sent an end-to-end encrypted envelope—and that it was not tampered
+    with or replayed under a different counter—without learning its
+    plaintext. Raises MessageError on any failure.
+    """
+    sender, counter, ts, wrapped, nonce, tag, ciphertext, signature, aad = _parse_envelope(data)
+    if sender_public_pem is not None:
+        if not signature or not asymmetric.rsa_verify(
+                sender_public_pem, _signed_bytes(aad, wrapped, nonce, tag, ciphertext), signature):
+            raise MessageError("signature check failed")
+    return EnvelopeHeader(sender, counter, ts, len(wrapped), bool(signature))
 
 
 def build_message(plaintext: bytes, *, sender: str, counter: int = 0,
@@ -85,36 +144,31 @@ def open_message(data: bytes, *, expected_sender: Optional[str] = None,
                  sender_public_pem: Optional[bytes] = None,
                  expected_counter: Optional[int] = None,
                  now: Optional[float] = None,
-                 max_skew: float = settings.MAX_CLOCK_SKEW_S) -> Message:
+                 max_skew: float = settings.MAX_CLOCK_SKEW_S,
+                 check_freshness: bool = True) -> Message:
     """Verify and decrypt. Raises MessageError on any failure.
 
     If `sender_public_pem` is given, a valid signature is REQUIRED (no downgrade).
+
+    ``check_freshness=False`` disables the timestamp window. That is for
+    stored-and-forwarded end-to-end messages, which may be retrieved long
+    after they were sent; replay protection then comes from the caller
+    tracking (sender, counter) pairs instead of the clock. Live channel
+    traffic must keep the default True.
     """
     if (session_key is None) == (recipient_private_pem is None):
         raise ValueError("give exactly one of session_key or recipient_private_pem")
-    try:
-        if len(data) > settings.MAX_FRAME_BYTES:
-            raise ValueError("too large")
-        env = loads(data)
-        if env.get("v") != VERSION or any(f not in env for f in _FIELDS):
-            raise ValueError("bad envelope")
-        sender, counter, ts = env["sender"], env["counter"], env["ts"]
-        if not isinstance(sender, str) or type(counter) is not int or type(ts) is not int:
-            raise ValueError("bad header")
-        wrapped, nonce = b64d(env["wrapped_key"]), b64d(env["nonce"])
-        tag, ciphertext, signature = b64d(env["tag"]), b64d(env["ciphertext"]), b64d(env["signature"])
-    except (ValueError, TypeError) as exc:
-        raise MessageError("invalid message") from exc
+    (sender, counter, ts, wrapped, nonce, tag,
+     ciphertext, signature, aad) = _parse_envelope(data)
 
     if expected_sender is not None and sender != expected_sender:
         raise MessageError("invalid message")
     current = now if now is not None else time.time()
-    if abs(current - ts) > max_skew:
+    if check_freshness and abs(current - ts) > max_skew:
         raise MessageError("message expired or from the future")
     if expected_counter is not None and counter != expected_counter:
         raise MessageError("unexpected message counter (replay or loss)")
 
-    aad = _aad(sender, counter, ts)
     if sender_public_pem is not None:
         if not signature or not asymmetric.rsa_verify(
                 sender_public_pem, _signed_bytes(aad, wrapped, nonce, tag, ciphertext), signature):

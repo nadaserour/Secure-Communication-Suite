@@ -19,6 +19,7 @@ from src.authentication.user_auth import UserAuth
 from src.communication.message_handler import MessageError, build_message, open_message
 from src.communication.pipeline_client import ThreadedSecureClient
 from src.communication.secure_channel import ChannelError, SecureClient, SecureServer, fingerprint
+from src.communication.secure_messaging import ClientIdentity
 from src.cryptography import asymmetric
 from src.key_management import key_storage
 from src.utils.serialization import b64d, b64e, loads, dumps
@@ -206,6 +207,60 @@ def run_demo(_args=None):
     print("  pipeline threads after close:",
           {k: v for k, v in after.items() if k.endswith("_alive")},
           "(the server closed the connection after logout, as designed)")
+
+    print("\n=== 5. End-to-end encrypted Alice -> Bob messaging ===")
+    print("The server authenticates Alice and routes her message, but the message")
+    print("itself is sealed to Bob's RSA key. The server can verify Alice's")
+    print("signature; it cannot decrypt the content.")
+    e2e_sessions = SessionManager()
+    e2e_auth = UserAuth(e2e_sessions)               # fresh in-memory service for this section
+    e2e_server = SecureServer(e2e_auth, e2e_sessions).start()
+    e2e_host, e2e_port = e2e_server.address
+    e2e_pin = os.path.join(tempfile.mkdtemp(), "pin.pem")
+
+    alice_id = ClientIdentity.generate("alice")
+    bob_id = ClientIdentity.generate("bob")
+    alice = SecureClient(e2e_host, e2e_port, pin_path=e2e_pin)
+    bob = SecureClient(e2e_host, e2e_port, pin_path=e2e_pin)
+    try:
+        alice.connect()
+        bob.connect()
+        alice.set_identity(alice_id)
+        bob.set_identity(bob_id)
+        # Fingerprints exchanged out-of-band (here: the demo harness knows
+        # both identities) and pinned locally, so the server cannot
+        # substitute a key at fetch time.
+        alice.trust_peer("bob", bob_id.public_pem)
+        bob.trust_peer("alice", alice_id.public_pem)
+        print("register alice:", alice.register("alice", "Passw0rd123"))
+        print("register bob:", bob.register("bob", "Passw0rd456"))
+        print("login alice:", {k: v for k, v in alice.login("alice", "Passw0rd123").items() if k != "token"})
+        print("login bob:", {k: v for k, v in bob.login("bob", "Passw0rd456").items() if k != "token"})
+
+        sent = alice.send_encrypted("bob", "Meet at 10:00")
+        print("alice sent:", {k: sent[k] for k in ("ok", "message_id", "recipient") if k in sent})
+        print("server authenticated sender:", alice.whoami().get("user"))
+
+        stored = e2e_server.inbox.peek("bob")
+        mailbox_bytes = b" ".join(record.envelope for record in stored)
+        print(f"server mailbox holds {len(stored)} opaque envelope(s)")
+        print("plaintext visible in server mailbox:", b"Meet at 10:00" in mailbox_bytes)
+        try:
+            open_message(stored[0].envelope, recipient_private_pem=e2e_server.private_pem,
+                         sender_public_pem=alice_id.public_pem, check_freshness=False)
+            print("server-side decryption attempt: ACCEPTED (BUG!)")
+        except MessageError as exc:
+            print("server-side decryption attempt: rejected ->", exc)
+
+        received = bob.receive_encrypted()
+        for message in received:
+            print(f"Bob decrypted from {message.sender}: {message.text}")
+        print("Bob's inbox after reading:", bob.receive_encrypted())
+        print("logout alice:", alice.logout())
+    finally:
+        alice.close()
+        bob.close()
+        e2e_server.stop()
 
     server.stop()
     print("\nDemo finished.")

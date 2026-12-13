@@ -17,8 +17,7 @@
 `ThreadedSecureClient` subclasses Member 4's `SecureClient` and reuses its
 handshake and key pinning unchanged; only `request()` is replaced. The
 handshake, session key, sender names and per-direction counters are exactly
-Member 4's, so the server cannot tell the difference. `secure_channel.py` is
-not modified.
+Member 4's, so the server cannot tell the difference.
 
 Pairing note (read this before using it concurrently): replies are matched to
 requests strictly in stream order, which is how the server answers. A single
