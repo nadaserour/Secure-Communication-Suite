@@ -26,9 +26,10 @@ from src.communication.message_handler import MessageError, build_message, open_
 from src.cryptography import asymmetric, hashing
 from src.key_management import key_exchange, key_generator
 from src.utils.serialization import b64d, b64e, dumps, loads, recv_frame, send_frame
-from src.utils.validators import ValidationError, validate_text
+from src.utils.validators import ValidationError, validate_text, validate_username
 
 CLIENT, SERVER = "client", "server"
+MAX_PENDING_MESSAGES_PER_USER = 100
 
 
 def fingerprint(public_pem: bytes) -> str:
@@ -83,6 +84,8 @@ class SecureServer:
                  host: str = settings.DEFAULT_HOST, port: int = 0,
                  private_pem: Optional[bytes] = None, public_pem: Optional[bytes] = None):
         self.auth, self.sessions = auth, sessions
+        self._mailboxes: dict[str, list[dict]] = {}
+        self._mailbox_lock = threading.Lock()
         if private_pem is None:
             private_pem, public_pem = asymmetric.generate_rsa_keypair(settings.RSA_BITS)
         self.private_pem, self.public_pem = private_pem, public_pem
@@ -126,6 +129,21 @@ class SecureServer:
                 text = validate_text(req.get("text"))
                 return {"ok": True, "echo": text,
                         "sha256": hashing.sha256_digest(text.encode()).hex()}, token
+            if action == "send_message":
+                recipient = validate_username(req.get("recipient")).lower()
+                text = validate_text(req.get("text"))
+                if not self.auth.user_exists(recipient):
+                    return {"ok": False, "error": "recipient not found"}, token
+                with self._mailbox_lock:
+                    inbox = self._mailboxes.setdefault(recipient, [])
+                    if len(inbox) >= MAX_PENDING_MESSAGES_PER_USER:
+                        return {"ok": False, "error": "recipient inbox is full"}, token
+                    inbox.append({"sender": user, "text": text})
+                return {"ok": True, "recipient": recipient}, token
+            if action == "receive_messages":
+                with self._mailbox_lock:
+                    messages = self._mailboxes.pop(user, [])
+                return {"ok": True, "messages": messages}, token
             if action == "logout":
                 self.sessions.invalidate(req.get("token"))
                 return {"ok": True, "close": True}, None
@@ -209,6 +227,14 @@ class SecureClient:
 
     def echo(self, text) -> dict:
         return self.request({"action": "echo", "text": text})
+
+    def send_message(self, recipient, text) -> dict:
+        """Queue a message for another registered account on this server."""
+        return self.request({"action": "send_message", "recipient": recipient, "text": text})
+
+    def receive_messages(self) -> dict:
+        """Fetch and remove the messages waiting in this account's inbox."""
+        return self.request({"action": "receive_messages"})
 
     def logout(self) -> dict:
         resp = self.request({"action": "logout"})
