@@ -75,7 +75,9 @@ SecureServer(auth, sessions, host, port).start()      SecureClient(host, port, p
 1. client -> `{"type":"hello"}`  2. server -> `{"type":"server_hello","public_key":PEM}` (client pins it, TOFU)
 3. client -> `{"type":"key_exchange","wrapped_key":RSA-OAEP(AES session key)}`
 4. every later frame is a session-mode envelope; client sender=`client`, server sender=`server` (signed);
-   strict per-direction counters; requests: register, login, whoami, echo, logout.
+   strict per-direction counters; requests: register, login, whoami, echo, send_message,
+   receive_messages, logout. Direct messages are queued in the server's in-memory
+   per-user inbox and relayed over each user's existing encrypted channel.
 
 ## Files marked STUB 
 `src/cryptography/symmetric.py`, `asymmetric.py`, `hashing.py`,

@@ -104,3 +104,10 @@ class UserAuth:
 
     def logout(self, token) -> bool:
         return self._sessions.invalidate(token)
+
+    def user_exists(self, username) -> bool:
+        """Return whether a registered username exists, case-insensitively."""
+        if not isinstance(username, str):
+            return False
+        with self._lock:
+            return username.lower() in self._users

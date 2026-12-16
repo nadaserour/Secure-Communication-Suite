@@ -4,6 +4,7 @@
   python main.py server [--port 5050]      # run the secure service
   python main.py client [--port 5050]      # interactive client (synchronous)
   python main.py threaded [--port 5050]    # interactive client via Member 5's threaded pipeline
+  python main.py gui                       # graphical interface
 """
 import argparse
 import getpass
@@ -213,13 +214,17 @@ def run_demo(_args=None):
 
 def main():
     p = argparse.ArgumentParser(description="Secure Communication Suite")
-    p.add_argument("mode", choices=["demo", "server", "client", "threaded"])
+    p.add_argument("mode", choices=["demo", "server", "client", "threaded", "gui"])
     p.add_argument("--host", default=settings.DEFAULT_HOST)
     p.add_argument("--port", type=int, default=settings.DEFAULT_PORT)
     p.add_argument("--ephemeral", action="store_true",
                    help="server only: generate a throwaway RSA key instead of loading "
                         "the persisted one from the encrypted key store")
     args = p.parse_args()
+    if args.mode == "gui":
+        from gui import main as run_gui
+        run_gui()
+        return
     {"demo": run_demo, "server": run_server, "client": run_client,
      "threaded": run_threaded_client}[args.mode](args)
 
