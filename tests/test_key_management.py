@@ -6,9 +6,14 @@ passphrase, and rotation / revocation / expiry are correctly enforced.
 Also covers key generation (Member 1) and RSA key exchange (Member 2), which have
 no test file of their own in the project layout.
 """
+import base64
+import csv
 import json
 import os
+import re
+import subprocess
 import threading
+from io import StringIO
 
 import pytest
 
@@ -76,10 +81,62 @@ def test_no_plaintext_key_on_disk(store, store_dir):
                 assert b"alice.session" not in blob
 
 
+def _windows_acl_sddl(path):
+    """Read a path's SDDL ACL using Windows PowerShell's Get-Acl."""
+    # Pass a Base64-encoded UTF-16LE script so paths with spaces, quotes, or
+    # PowerShell metacharacters remain data rather than becoming script text.
+    safe_path = os.path.abspath(path).replace("'", "''")
+    script = f"(Get-Acl -LiteralPath '{safe_path}').Sddl"
+    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_script],
+        check=True, capture_output=True, text=True,
+    )
+    return result.stdout.strip()
+
+
+def _windows_current_user_sid():
+    result = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        check=True, capture_output=True, text=True,
+    )
+    return next(csv.reader(StringIO(result.stdout)))[-1]
+
+
+def _assert_private_windows_acl(path, current_user_sid):
+    sddl = _windows_acl_sddl(path)
+    owner_match = re.search(r"O:(S-\d+(?:-\d+)+)", sddl)
+    assert owner_match, f"could not read ACL owner for {path}"
+    assert owner_match.group(1) == current_user_sid, f"unexpected ACL owner for {path}"
+
+    # Windows SDDL uses aliases such as SY and BA for SYSTEM and
+    # BUILTIN\Administrators, while some environments emit their full SIDs.
+    allowed_principals = {
+        current_user_sid, "SY", "BA", "OW", "CO",
+        "S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4",
+    }
+    allow_types = {"A", "OA", "XA", "ZA"}
+    allowed_aces = set()
+    for ace in re.findall(r"\(([^()]*)\)", sddl):
+        fields = ace.split(";")
+        if fields[0] in allow_types:
+            allowed_aces.add(fields[-1])
+    assert allowed_aces <= allowed_principals, (
+        f"{path} grants access to unexpected Windows principals: "
+        f"{sorted(allowed_aces - allowed_principals)}"
+    )
+
+
 def test_blob_file_permissions(store, store_dir):
     store.save_key("alice.session", AES_KEY, "AES")
     blobs = [n for n in os.listdir(store_dir) if n.endswith(".blob")]
     assert blobs, "expected an encrypted blob on disk"
+    if os.name == "nt":
+        user_sid = _windows_current_user_sid()
+        _assert_private_windows_acl(store_dir, user_sid)
+        for name in blobs:
+            _assert_private_windows_acl(os.path.join(store_dir, name), user_sid)
+        return
     for name in blobs:
         assert os.stat(os.path.join(store_dir, name)).st_mode & 0o777 == 0o600
     assert os.stat(store_dir).st_mode & 0o777 == 0o700

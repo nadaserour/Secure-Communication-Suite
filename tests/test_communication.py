@@ -1,5 +1,6 @@
 import os
 import queue
+import secrets
 import socket
 import threading
 import time
@@ -21,6 +22,7 @@ from src.communication.secure_sender import (
     raw_codec,
 )
 from src.cryptography import asymmetric, symmetric
+from config import settings
 from src.key_management import key_generator, key_storage
 from src.utils.serialization import b64d, b64e, dumps, loads, recv_frame, send_frame
 
@@ -29,6 +31,13 @@ from src.utils.serialization import b64d, b64e, dumps, loads, recv_frame, send_f
 def keys():
     return {"alice": asymmetric.generate_rsa_keypair(), "bob": asymmetric.generate_rsa_keypair(),
             "eve": asymmetric.generate_rsa_keypair()}
+
+
+@pytest.fixture(autouse=True)
+def isolate_client_identity_store(tmp_path, monkeypatch):
+    """Keep each test's local identity files out of the real project data dir."""
+    monkeypatch.setattr(settings, "USER_KEY_STORE_DIR", str(tmp_path / "client_identities"))
+    monkeypatch.setattr(settings, "LEGACY_USER_KEY_STORE_DIR", str(tmp_path / "user_keys"))
 
 
 def tamper(envelope: bytes, field: str, mutate) -> bytes:
@@ -45,11 +54,25 @@ def tamper(envelope: bytes, field: str, mutate) -> bytes:
 # ---------------- hybrid mode ----------------
 def test_hybrid_roundtrip_with_signature(keys):
     (a_priv, a_pub), (b_priv, _) = keys["alice"], keys["bob"]
-    wire = build_message(b"hello bob", sender="alice", recipient_public_pem=keys["bob"][1],
+    wire = build_message(b"hello bob", sender="alice", recipient="bob",
+                         recipient_public_pem=keys["bob"][1],
                          sender_private_pem=a_priv)
     m = open_message(wire, recipient_private_pem=b_priv, sender_public_pem=a_pub,
-                     expected_sender="alice")
+                     expected_sender="alice", expected_recipient="bob")
     assert m.plaintext == b"hello bob" and m.sender == "alice"
+
+
+def test_recipient_is_bound_to_header_and_signature(keys):
+    wire = build_message(b"for bob", sender="alice", recipient="bob",
+                         recipient_public_pem=keys["bob"][1],
+                         sender_private_pem=keys["alice"][0])
+    changed = tamper(wire, "recipient", lambda _value: "mallory")
+    with pytest.raises(MessageError):
+        open_message(changed, recipient_private_pem=keys["bob"][0],
+                     sender_public_pem=keys["alice"][1])
+    with pytest.raises(MessageError):
+        open_message(wire, recipient_private_pem=keys["bob"][0],
+                     sender_public_pem=keys["alice"][1], expected_recipient="mallory")
 
 
 def test_plaintext_not_visible_on_wire(keys):
@@ -107,6 +130,14 @@ def test_stale_and_future_messages_rejected(keys):
     with pytest.raises(MessageError):
         open_message(wire, recipient_private_pem=keys["bob"][0], now=1_000_000 - 301)
     assert open_message(wire, recipient_private_pem=keys["bob"][0], now=1_000_100)
+
+
+def test_direct_message_can_be_opened_after_five_minutes(keys):
+    wire = build_message(b"offline delivery", sender="alice", recipient="bob",
+                         recipient_public_pem=keys["bob"][1], now=1_000_000)
+    opened = open_message(wire, recipient_private_pem=keys["bob"][0],
+                          expected_recipient="bob", now=1_001_000, max_skew=None)
+    assert opened.plaintext == b"offline delivery"
 
 
 def test_expected_sender_blocks_reflection(keys):
@@ -224,11 +255,13 @@ def test_tampered_frame_drops_connection(service):
     send_frame(s, dumps({"type": "hello"}))
     hello = loads(recv_frame(s))
     from src.key_management import key_exchange
+    server_nonce = b64d(hello["server_nonce"])
     key = key_generator.generate_aes_key()
     send_frame(s, dumps({"type": "key_exchange",
-                         "wrapped_key": b64e(key_exchange.wrap_key(key, hello["public_key"].encode()))}))
+                         "wrapped_key": b64e(key_exchange.wrap_session_key(
+                             key, server_nonce, hello["public_key"].encode()))}))
     good = build_message(dumps({"action": "register", "username": "x" * 5, "password": "Passw0rd123"}),
-                         sender="client", counter=0, session_key=key)
+                         sender="client", counter=0, session_key=key, session_context=server_nonce)
     bad = tamper(good, "ciphertext", lambda raw: raw.__setitem__(0, raw[0] ^ 1))
     send_frame(s, bad)
     with pytest.raises(ConnectionError):
@@ -242,10 +275,13 @@ def test_replayed_request_frame_drops_connection(service):
     send_frame(s, dumps({"type": "hello"}))
     hello = loads(recv_frame(s))
     from src.key_management import key_exchange
+    server_nonce = b64d(hello["server_nonce"])
     key = key_generator.generate_aes_key()
     send_frame(s, dumps({"type": "key_exchange",
-                         "wrapped_key": b64e(key_exchange.wrap_key(key, hello["public_key"].encode()))}))
-    frame = build_message(dumps({"action": "whoami"}), sender="client", counter=0, session_key=key)
+                         "wrapped_key": b64e(key_exchange.wrap_session_key(
+                             key, server_nonce, hello["public_key"].encode()))}))
+    frame = build_message(dumps({"action": "whoami"}), sender="client", counter=0,
+                          session_key=key, session_context=server_nonce)
     send_frame(s, frame)
     recv_frame(s)                                  # first use is answered
     send_frame(s, frame)                           # exact replay
@@ -709,9 +745,8 @@ def test_threaded_client_round_trip(service):
 def test_threaded_client_concurrent_producers_lose_nothing(service):
     """Many threads share one pipeline; every message must come back exactly once.
 
-    Replies are paired strictly in stream order, so a thread may receive another
-    thread's echo. The guarantee under test is therefore multiset equality - no
-    message lost, duplicated or corrupted - not per-thread pairing.
+    The threaded client serializes each request/reply pair despite the protocol
+    having no request IDs. Every caller should therefore receive its own echo.
     """
     client = _threaded_client(service)
     client.register("alice", "Passw0rd123")
@@ -786,7 +821,10 @@ def test_threaded_client_raises_on_a_garbage_frame():
         try:
             if loads(recv_frame(conn)).get("type") != "hello":
                 return
-            send_frame(conn, dumps({"type": "server_hello", "public_key": public.decode()}))
+            from src.utils.serialization import b64e
+            server_nonce = secrets.token_bytes(32)
+            send_frame(conn, dumps({"type": "server_hello", "public_key": public.decode(),
+                                    "server_nonce": b64e(server_nonce)}))
             if loads(recv_frame(conn)).get("type") != "key_exchange":
                 return
             send_frame(conn, b"this is not an encrypted envelope at all")

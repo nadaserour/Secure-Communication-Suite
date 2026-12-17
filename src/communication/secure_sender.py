@@ -350,7 +350,8 @@ def raw_codec(key_provider: Callable[[], bytes]):
 
 def envelope_encryptor(sender: str, counter: Counter, key_provider: Callable[[], bytes], *,
                         recipient_public_pem: Optional[bytes] = None,
-                        sender_private_pem: Optional[bytes] = None):
+                        sender_private_pem: Optional[bytes] = None,
+                        session_context: bytes = b""):
     """Build an encryptor for Member 4's hybrid message format.
 
     Give `recipient_public_pem` for the hybrid mode (a fresh AES key per message,
@@ -367,6 +368,7 @@ def envelope_encryptor(sender: str, counter: Counter, key_provider: Callable[[],
             options["session_key"] = key_provider()
         if sender_private_pem is not None:
             options["sender_private_pem"] = sender_private_pem
+        options["session_context"] = session_context
         return build_message(plaintext, **options)
     return encrypt
 
@@ -376,7 +378,8 @@ def envelope_decryptor(key_provider: Callable[[], bytes], *,
                         recipient_private_pem: Optional[bytes] = None,
                         sender_public_pem: Optional[bytes] = None,
                         enforce_counter: bool = False,
-                        counter: Optional[Counter] = None):
+                        counter: Optional[Counter] = None,
+                        session_context: bytes = b""):
     """Build a decryptor for Member 4's hybrid message format.
 
     `enforce_counter` turns on the strict per-direction counter. It is only safe
@@ -395,6 +398,7 @@ def envelope_decryptor(key_provider: Callable[[], bytes], *,
             options["expected_sender"] = expected_sender
         if sender_public_pem is not None:
             options["sender_public_pem"] = sender_public_pem
+        options["session_context"] = session_context
 
         if enforce_counter:
             if counter is None:
@@ -413,7 +417,8 @@ def envelope_codec(sender: str, key_provider: Callable[[], bytes], *,
                    expected_sender: Optional[str] = None,
                    recipient_private_pem: Optional[bytes] = None,
                    sender_public_pem: Optional[bytes] = None,
-                   enforce_counter: bool = False):
+                   enforce_counter: bool = False,
+                   session_context: bytes = b""):
     """Return ``(encrypt, decrypt)`` for Member 4's hybrid message format.
 
     The two directions get separate counters: one for the messages going out and
@@ -423,11 +428,13 @@ def envelope_codec(sender: str, key_provider: Callable[[], bytes], *,
     receive_counter = Counter()
     encrypt = envelope_encryptor(sender, send_counter, key_provider,
                                   recipient_public_pem=recipient_public_pem,
-                                  sender_private_pem=sender_private_pem)
+                                  sender_private_pem=sender_private_pem,
+                                  session_context=session_context)
     decrypt = envelope_decryptor(key_provider,
                                   expected_sender=expected_sender,
                                   recipient_private_pem=recipient_private_pem,
                                   sender_public_pem=sender_public_pem,
                                   enforce_counter=enforce_counter,
-                                  counter=receive_counter)
+                                  counter=receive_counter,
+                                  session_context=session_context)
     return encrypt, decrypt

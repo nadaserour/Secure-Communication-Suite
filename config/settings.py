@@ -29,3 +29,7 @@ DATA_DIR = "data"
 USER_DB_FILE = "data/users.json"
 SERVER_PIN_FILE = "data/known_server.pem"
 KEY_STORE_DIR = "data/keys"        # encrypted key store (key_storage reads this)
+USER_KEY_STORE_DIR = "data/client_identities"  # per-user keys protected by the account password
+LEGACY_USER_KEY_STORE_DIR = "data/user_keys"  # account-password protected identities from v1
+IDENTITY_DB_FILE = "data/user_identities.json"  # public keys only
+MAILBOX_FILE = "data/mailboxes.json"  # durable queues containing encrypted envelopes only

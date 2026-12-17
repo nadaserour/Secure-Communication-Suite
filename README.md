@@ -14,7 +14,12 @@ A Python suite that secures communication with AES, RSA, SHA-256, password-based
 | SHA-256, password hashing | Member 3 | Done |
 | Key storage, threaded workers | Member 5 | Done, 102 tests |
 
-**237 tests pass, with no skips.**
+**Latest test attempt:** `python -m pytest -q` could not collect tests in the
+current environment (Python 3.12 instead of the project's 3.14 pin, missing
+PyCryptodome, and access denied to existing `data/` key stores). This is not a
+test failure count. Run it in the configured project environment before
+submission. Unit tests cover direct-message recipient binding and offline
+message age; the full two-account mailbox flow still needs an integration test.
 
 Every module is implemented by its owner against the signatures in
 `INTERFACES.md`, and all four branches are merged into `main`.
@@ -50,6 +55,10 @@ python main.py gui          #1 client, repeat in another terminal for more clien
 ```
 Run commands from the project root.
 
+The account password also unlocks that device's encrypted local messaging keys;
+there is no second passphrase. Changing the account password is not supported
+by this app and would require re-encrypting the local keys.
+
 ## GUI guide
 
 Start the GUI with `python main.py gui`. It opens the login screen and tries to
@@ -62,13 +71,24 @@ a local test server, or inspect the server-key fingerprint.
 Choose **Log in** for an existing account or **Create account** to register one.
 After registration, the GUI logs in and opens the chat screen. To start a
 conversation, type the other registered user's username in the left search box and
-press Enter. Select a conversation to view it; messages from that user arrive
-automatically, and unread messages are marked in the chat list.
+press Enter. Select a conversation to view it; inbox polling fetches available
+messages automatically, and unread messages are marked in the chat list. Delivery
+is not confirmed to the sender, and messages older than five minutes are rejected.
 
 The server relays messages between users. Each client-server connection is encrypted
-with the project's AES-EAX channel, but the server handles the message text; this is
-encryption in transit, not end-to-end encryption between users. The regular server
-keeps account records in `data/users.json` and pending messages in memory.
+with the project's AES-EAX channel, and direct messages are separately encrypted for
+the recipient before they reach the server. The server queues the encrypted envelope
+and cannot read the message text. User private identity keys are stored locally in
+`data/client_identities/<username>` encrypted using the account password; the
+server stores public identity keys in `data/user_identities.json`.
+The account password travels only inside the encrypted client-server channel. On first
+contact, the client automatically pins and trusts the first peer key it sees
+(trust on first use). Later changes to that key are rejected. This requires no
+fingerprint exchange, but it cannot detect a key substitution on first contact.
+This is a course-project design, not a
+production messaging protocol. Account records remain
+in `data/users.json`; ciphertext inboxes persist in `data/mailboxes.json` until
+the client acknowledges processing them. Each inbox holds up to 100 messages.
 
 ### Security Center
 
@@ -139,17 +159,34 @@ pip install -r requirements.txt
 python demo_member5.py                # ~7 300 msg/s instead of ~2 600
 ```
 
-Verified on 3.14.6+freethreaded: all 237 tests pass under `-W error`, and both
-demos work. See `docs/report-member5.md` §4.2 for the measurements.
+Previously recorded baseline: 237 tests passed on 3.14.6+freethreaded under `-W error`.
+The baseline predates the end-to-end delivery changes and does not validate that
+path. See `docs/report-member5.md` for the measurements.
 
 ## How it works
 
-- **Messages:** AES-256-EAX encrypts `SHA-256(plaintext) || plaintext`. The key is wrapped with RSA-OAEP, or a session key is used instead. Header fields are authenticated, and an optional RSA-PSS signature covers the whole message.
-- **Secure channel:** the client pins the server's RSA key and sends an AES session key wrapped with it. All later traffic, including passwords, is encrypted. Counters and timestamps block replays, and tampered frames are dropped silently. The server loads its persistent RSA key from the encrypted key store on startup, so its fingerprint survives restarts and pinned clients reconnect without complaint.
-- **Concurrent pipeline:** plaintext moves through `plaintext_queue` → `EncryptionWorker` → `ciphertext_queue` → `DecryptionWorker` → `decrypted_queue`, so the cryptography runs on worker threads rather than the caller's thread, and a tampered frame is reported on an error queue instead of stopping the worker. `ThreadedSecureClient` (`python main.py threaded`, and section 4 of the demo) bridges those queues to Member 4's TCP channel with writer/reader threads, reusing its handshake and key pinning unchanged — so many threads can feed one encrypted connection, with every message delivered exactly once.
-- **Key storage:** key material is sealed in AES-256-EAX containers under a key derived with PBKDF2-HMAC-SHA256 (600 000 iterations). Only the metadata index is stored in the clear, so keys can be listed and revoked without the secret. Keys rotate, revoke and expire, and a revoked key can never be returned to active.
+- **Messages:** client-server traffic uses the AES-EAX session channel. Direct messages use a fresh AES key wrapped with the recipient's RSA-OAEP public key; the envelope is signed with the sender's RSA-PSS signing key. The receiver verifies the signature and decrypts locally, while the server only relays the envelope.
+- **Secure channel:** the client pins the server's RSA key and sends an AES session key wrapped with it. The server adds a fresh nonce to each handshake; the wrapped key and every encrypted frame are bound to that nonce, preventing captured key exchanges or frames from being replayed in a later connection. All later traffic, including passwords, is encrypted. Channel counters reject replayed frames. The server loads its persistent RSA key from the encrypted key store on startup, so its fingerprint survives restarts and pinned clients reconnect without complaint.
+- **Concurrent pipeline:** plaintext moves through `plaintext_queue` → `EncryptionWorker` → `ciphertext_queue` → `DecryptionWorker` → `decrypted_queue`, so the cryptography runs on worker threads rather than the caller's thread, and a tampered frame is reported on an error queue instead of stopping the worker. `ThreadedSecureClient` (`python main.py threaded`, and section 4 of the demo) bridges those queues to Member 4's TCP channel with writer/reader threads. Concurrent `request()` calls are serialized over the full send-and-receive exchange so each caller gets its own reply.
+- **Key storage:** key material is sealed in AES-256-EAX containers under a key derived with PBKDF2-HMAC-SHA256 (600 000 iterations). User messaging private keys are kept in per-user local stores; only public keys go to the server. Only the metadata index is stored in the clear, so keys can be listed and revoked without the secret. Keys rotate, revoke and expire, and a revoked key can never be returned to active.
 - **Authentication:** salted password hashes only, a lockout after repeated failures, and identical errors for unknown users and wrong passwords.
 - **Sessions:** random 256-bit tokens stored only as hashes, with an idle timeout, a maximum lifetime, and logout.
+
+The interactive client supports `/send <username> <message>`, `/inbox`,
+`/identity`, and `/peer <username>`. Peer keys are pinned and trusted
+automatically on first use; no manual fingerprint step is needed. The first key
+may still have been substituted by an attacker.
+The account password protects the local messaging private keys and is sent only
+inside the encrypted client-server session. Legacy keys from the earlier
+`data/user_keys` location are migrated on first use. If keys were created by the
+intermediate build under a separate local passphrase, preserve that store and
+re-encrypt it with the account password before switching to this build.
+The server persists queued ciphertext in `data/mailboxes.json`; clients remove
+messages only after processing them, and duplicate direct-message counters are
+rejected across restarts. Direct messages do not expire by timestamp, so offline
+recipients can receive older queued messages. The server inbox is limited to
+100 pending messages per user. The sender sees success when the relay queues a
+message; the application does not send a separate delivery receipt.
 
 ## Layout
 
@@ -161,10 +198,10 @@ config/settings.py              shared constants
 src/communication/              message_handler.py, secure_channel.py,
                                 secure_sender.py, secure_receiver.py,
                                 pipeline_client.py
-src/authentication/             user_auth.py, session_manager.py (+ password_manager)
+src/authentication/             user_auth.py, identity_directory.py, session_manager.py
 src/utils/                      serialization.py, validators.py
 src/cryptography/               symmetric, asymmetric, hashing
-src/key_management/             key_generator, key_exchange, key_storage
+src/key_management/             key_generator, key_exchange, key_storage, user_identity
 tests/                          test_symmetric, test_asymmetric, test_hashing,
                                 test_key_management, test_authentication,
                                 test_communication
@@ -177,7 +214,8 @@ docs/                           design documents, report drafts and slides
 
 - The server loads its RSA key from the encrypted key store (`data/keys`), so its fingerprint is stable across restarts. `python main.py server --ephemeral` restores the old behaviour (a fresh key per start) for throwaway runs — a pinned client will then report "key changed" until its pin is deleted (`data/known_server.pem`). A wrong store passphrase makes the server refuse to start rather than silently adopt a new identity.
 - The first connection trusts the server key on first use. The fingerprint is shown for manual checking.
-- Client messages are authenticated by the session key and are not individually signed. Server replies are signed.
+- Client/server requests are authenticated by the session key and are not individually signed; server replies are signed. Direct user messages are separately signed by the sender and verified by the recipient.
+- A user's account password unlocks their local messaging private keys. A malicious server that captures a login password and later obtains that user's encrypted key-store files could unlock those keys; encryption of the local files does not protect against that combined compromise.
 - Users are stored in `data/users.json` (hashes only), with no external database.
 - The key store is tested against a local filesystem; atomic replacement via `os.replace` is POSIX behaviour, and the `0600` mode bits have no meaning on Windows.
 - Throughput figures in the report are single-machine and use an in-process load, not real socket I/O.
