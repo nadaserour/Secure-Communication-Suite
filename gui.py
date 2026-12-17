@@ -32,6 +32,7 @@ from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import UserAuth
 from src.communication import secure_channel
 from src.communication.secure_channel import ChannelError, SecureClient, SecureServer
+from src.storage.chat_history import ChatHistory, StoredMessage
 
 APP_NAME = "Secure Communication Suite"
 POLL_MS = 1200
@@ -1505,6 +1506,7 @@ class SuiteGUI:
         self.fingerprint = ""
         self.me = ""
         self.chats: dict[str, Chat] = {}
+        self.history: ChatHistory | None = None
         self.active: str | None = None
         self.known_plain: set[bytes] = set()
         self.server = self.server_sessions = self.server_auth = None
@@ -1699,6 +1701,22 @@ class SuiteGUI:
         self.chats.clear()
         self.active = None
         self.known_plain.clear()
+        self.history = ChatHistory(username)
+        
+        # Load peers from local history into chat list
+        for peer in self.history.list_peers():
+            local_msgs = self.history.load(peer)
+            if local_msgs:
+                chat = Chat(peer)
+                for m in local_msgs:
+                    chat.msgs.append(Msg(m.id, m.mine, m.text, m.ts, m.status, m.error))
+                chat.last_ts = chat.msgs[-1].ts if chat.msgs else time.time()
+                self.chats[peer] = chat
+                # Track known plaintext for security inspector
+                for m in local_msgs:
+                    if len(m.text.encode()) >= 5:
+                        self.known_plain.add(m.text.encode())
+        
         self.chat.set_me(self.me)
         self.chat.search_var.set("")
         self.chat.show_empty()
@@ -1780,16 +1798,29 @@ class SuiteGUI:
             return
         incoming = resp.get("messages") or []
         touched, new_unread = set(), False
+        # Group incoming by sender for merging with local history
+        by_sender: dict[str, list[dict]] = {}
         for m in incoming:
             sender = str(m.get("sender", "unknown")).lower()
-            text = str(m.get("text", ""))
+            by_sender.setdefault(sender, []).append(m)
+
+        for sender, msgs in by_sender.items():
             chat = self._chat(sender)
-            ts = time.time()
-            self._msg_id += 1
-            chat.msgs.append(Msg(self._msg_id, False, text, ts))
-            chat.last_ts = ts
-            if len(text.encode()) >= 5:
-                self.known_plain.add(text.encode())
+            # Merge with local history (deduplicates by server_id)
+            if self.history:
+                merged = self.history.merge_server_messages(sender, msgs)
+                # Rebuild chat.msgs from merged history
+                chat.msgs = [Msg(m.id, m.mine, m.text, m.ts, m.status, m.error) for m in merged]
+            else:
+                # Fallback: append new messages
+                for m in msgs:
+                    text = str(m.get("text", ""))
+                    ts = time.time()
+                    self._msg_id += 1
+                    chat.msgs.append(Msg(self._msg_id, False, text, ts))
+                    if len(text.encode()) >= 5:
+                        self.known_plain.add(text.encode())
+            chat.last_ts = chat.msgs[-1].ts if chat.msgs else time.time()
             touched.add(sender)
             if sender != self.active:
                 chat.unread += 1
@@ -1801,7 +1832,7 @@ class SuiteGUI:
         self.refresh_list()
         self._update_title()
         if self.active in touched:
-            self.chat.view.refresh()
+            self.chat.view.set_messages(self.chats[self.active].msgs)
 
     # ------------------------------------------------------------- chats
     def _chat(self, peer) -> Chat:
@@ -1821,6 +1852,13 @@ class SuiteGUI:
             messagebox.showinfo(APP_NAME, "That's your own username.", parent=self.root)
             return
         chat = self._chat(peer)
+        # Load local history into chat
+        if self.history:
+            local_msgs = self.history.load(peer)
+            if local_msgs:
+                # Convert StoredMessage to Msg
+                for m in local_msgs:
+                    chat.msgs.append(Msg(m.id, m.mine, m.text, m.ts, m.status, m.error))
         chat.unread = 0
         self.active = peer
         if clear_search:
@@ -1851,6 +1889,10 @@ class SuiteGUI:
         chat.last_ts = msg.ts
         if len(text.encode()) >= 5:
             self.known_plain.add(text.encode())
+        # Save to local history
+        if self.history:
+            stored = StoredMessage(msg.id, True, text, msg.ts, "sending")
+            self.history.append(peer, stored)
         self.refresh_list()
         self.chat.view.refresh(force_bottom=True)
         self._deliver(peer, msg)
@@ -1864,10 +1906,15 @@ class SuiteGUI:
                 msg.status, msg.error = "sent", ""
             else:
                 msg.status, msg.error = "failed", resp.get("error", "Not delivered")
+            # Update local history
+            if self.history:
+                self.history.update_message_status(peer, msg.id, msg.status, msg.error)
             self._msg_changed(peer)
 
         def err(exc):
             msg.status, msg.error = "failed", self._friendly(exc)
+            if self.history:
+                self.history.update_message_status(peer, msg.id, msg.status, msg.error)
             self._msg_changed(peer)
             if isinstance(exc, (ChannelError, OSError)) and "not verified" not in str(exc).lower():
                 self.connection_lost(self._friendly(exc))
@@ -1882,6 +1929,8 @@ class SuiteGUI:
         if msg.status != "failed" or not self.active or not self.client:
             return
         msg.status, msg.error = "sending", ""
+        if self.history:
+            self.history.update_message_status(self.active, msg.id, "sending")
         self.chat.view.refresh()
         self._deliver(self.active, msg)
 
