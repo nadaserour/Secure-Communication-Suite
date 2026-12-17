@@ -32,7 +32,7 @@ from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import UserAuth
 from src.communication import secure_channel
 from src.communication.secure_channel import ChannelError, SecureClient, SecureServer
-from src.storage.chat_history import ChatHistory, StoredMessage
+from src.storage.chat_history import ChatHistory, ChatHistoryError, StoredMessage
 
 APP_NAME = "Secure Communication Suite"
 POLL_MS = 1200
@@ -1686,7 +1686,7 @@ class SuiteGUI:
             kind, resp = res
             if resp.get("ok") and kind == "login":
                 lg.reset_fields()
-                self.enter_chats(username)
+                self.enter_chats(username, password)
             else:
                 lg.set_message("bad", resp.get("error", "The server rejected that request."))
 
@@ -1696,16 +1696,21 @@ class SuiteGUI:
             self.connection_lost(self._friendly(exc))
         self.submit(work, done, err)
 
-    def enter_chats(self, username):
+    def enter_chats(self, username, password):
         self.me = username.lower()
         self.chats.clear()
         self.active = None
         self.known_plain.clear()
-        self.history = ChatHistory(username)
+        self.history = ChatHistory(username, password)
+        history_errors = []
         
         # Load peers from local history into chat list
         for peer in self.history.list_peers():
-            local_msgs = self.history.load(peer)
+            try:
+                local_msgs = self.history.load(peer)
+            except ChatHistoryError:
+                history_errors.append(peer)
+                continue
             if local_msgs:
                 chat = Chat(peer)
                 for m in local_msgs:
@@ -1722,6 +1727,13 @@ class SuiteGUI:
         self.chat.show_empty()
         self.login.pack_forget()
         self.chat.pack(fill="both", expand=True)
+        if history_errors:
+            messagebox.showwarning(
+                "Chat history",
+                "Some local histories could not be decrypted or read and were left untouched: "
+                + ", ".join(history_errors),
+                parent=self.root,
+            )
         self.refresh_list()
         self._update_title()
         self._polling, self._poll_inflight = True, False
@@ -1855,10 +1867,10 @@ class SuiteGUI:
         # Load local history into chat
         if self.history:
             local_msgs = self.history.load(peer)
-            if local_msgs:
-                # Convert StoredMessage to Msg
-                for m in local_msgs:
-                    chat.msgs.append(Msg(m.id, m.mine, m.text, m.ts, m.status, m.error))
+            chat.msgs = [
+                Msg(m.id, m.mine, m.text, m.ts, m.status, m.error)
+                for m in local_msgs
+            ]
         chat.unread = 0
         self.active = peer
         if clear_search:

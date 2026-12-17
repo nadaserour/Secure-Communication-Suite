@@ -7,6 +7,8 @@ import pytest
 import config.settings as settings
 from src.storage.chat_history import ChatHistory, StoredMessage
 
+HISTORY_TEST_PASSWORD = "history-test-password"
+
 
 @pytest.fixture
 def temp_settings():
@@ -20,7 +22,7 @@ def temp_settings():
 
 def test_chat_history_basic(temp_settings):
     """Test basic save/load of messages."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     
     msg1 = StoredMessage(1, True, "Hello!", 1000.0, "sent")
     msg2 = StoredMessage(2, False, "Hi there!", 1001.0, "received")
@@ -38,10 +40,10 @@ def test_chat_history_basic(temp_settings):
 
 def test_chat_history_persists_across_instances(temp_settings):
     """Test that messages persist when creating a new ChatHistory instance."""
-    history1 = ChatHistory("alice")
+    history1 = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     history1.append("bob", StoredMessage(1, True, "Hello!", 1000.0, "sent"))
     
-    history2 = ChatHistory("alice")
+    history2 = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     loaded = history2.load("bob")
     assert len(loaded) == 1
     assert loaded[0].text == "Hello!"
@@ -49,7 +51,7 @@ def test_chat_history_persists_across_instances(temp_settings):
 
 def test_chat_history_merge_server_messages_deduplicates(temp_settings):
     """Test that merge_server_messages deduplicates by server_id."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     
     # Pre-populate with a message that has a server_id
     history.append("bob", StoredMessage(1, False, "From server", 1000.0, "received", server_id="srv-123"))
@@ -70,7 +72,7 @@ def test_chat_history_merge_server_messages_deduplicates(temp_settings):
 
 def test_chat_history_merge_updates_sending_status(temp_settings):
     """Test that merge updates 'sending' -> 'sent' status."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     
     # Local message in 'sending' state
     history.append("bob", StoredMessage(1, True, "My msg", 1000.0, "sending", server_id="srv-123"))
@@ -85,7 +87,7 @@ def test_chat_history_merge_updates_sending_status(temp_settings):
 
 def test_chat_history_update_message_status(temp_settings):
     """Test updating message status."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     history.append("bob", StoredMessage(1, True, "Hello", 1000.0, "sending"))
     
     history.update_message_status("bob", 1, "sent")
@@ -96,7 +98,7 @@ def test_chat_history_update_message_status(temp_settings):
 
 def test_chat_history_multiple_peers(temp_settings):
     """Test history for multiple peers."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     
     history.append("bob", StoredMessage(1, True, "To Bob", 1000.0, "sent"))
     history.append("carol", StoredMessage(1, True, "To Carol", 1001.0, "sent"))
@@ -112,7 +114,7 @@ def test_chat_history_multiple_peers(temp_settings):
 
 def test_chat_history_list_peers(temp_settings):
     """Test listing peers with history."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     history.append("bob", StoredMessage(1, True, "Hi", 1000.0, "sent"))
     history.append("carol", StoredMessage(1, True, "Hi", 1001.0, "sent"))
     
@@ -124,7 +126,7 @@ def test_chat_history_list_peers(temp_settings):
 
 def test_chat_history_delete_peer(temp_settings):
     """Test deleting a peer's history."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     history.append("bob", StoredMessage(1, True, "Hi", 1000.0, "sent"))
     
     assert len(history.load("bob")) == 1
@@ -134,7 +136,7 @@ def test_chat_history_delete_peer(temp_settings):
 
 def test_chat_history_get_stats(temp_settings):
     """Test statistics."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     history.append("bob", StoredMessage(1, True, "Hello Bob!", 1000.0, "sent"))
     history.append("bob", StoredMessage(2, False, "Hi Alice!", 1001.0, "received"))
     
@@ -147,7 +149,7 @@ def test_chat_history_get_stats(temp_settings):
 
 def test_chat_history_special_chars_in_username(temp_settings):
     """Test that special characters in usernames are handled."""
-    history = ChatHistory("alice")
+    history = ChatHistory("alice", HISTORY_TEST_PASSWORD)
     # Peer with special chars
     history.append("bob.smith", StoredMessage(1, True, "Hi", 1000.0, "sent"))
     
