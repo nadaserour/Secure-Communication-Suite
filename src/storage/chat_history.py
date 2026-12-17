@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import threading
 import time
 from dataclasses import dataclass, asdict
@@ -10,6 +11,18 @@ from pathlib import Path
 from typing import Optional
 
 from config import settings
+from Crypto.Cipher import AES
+from Crypto.Hash import SHA1, SHA256
+from Crypto.Protocol.KDF import PBKDF2
+
+
+HISTORY_SALT_BYTES = 16
+HISTORY_KEY_BYTES = 32
+HISTORY_KDF_ITERATIONS = 600_000
+
+
+class ChatHistoryError(Exception):
+    """Raised when local encrypted history cannot be opened or saved."""
 
 
 @dataclass
@@ -45,12 +58,38 @@ class ChatHistory:
     Files: data/chat_history/<username>/<peer>.json
     """
 
-    def __init__(self, username: str):
+    def __init__(self, username: str, passphrase: str):
+        if not isinstance(passphrase, str) or not passphrase:
+            raise ValueError("a non-empty account password is required for chat history")
         self.username = username.lower()
         self.history_dir = Path(settings.DATA_DIR) / "chat_history" / self.username
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._cache: dict[str, list[StoredMessage]] = {}
+        salt_path = self.history_dir / ".history-salt"
+        try:
+            if salt_path.exists():
+                salt = salt_path.read_bytes()
+                if len(salt) != HISTORY_SALT_BYTES:
+                    raise ChatHistoryError("invalid chat-history key metadata")
+            else:
+                salt = secrets.token_bytes(HISTORY_SALT_BYTES)
+                try:
+                    with salt_path.open("xb") as handle:
+                        handle.write(salt)
+                except FileExistsError:
+                    salt = salt_path.read_bytes()
+                    if len(salt) != HISTORY_SALT_BYTES:
+                        raise ChatHistoryError("invalid chat-history key metadata")
+            self._key = PBKDF2(passphrase.encode("utf-8"), salt,
+                               dkLen=HISTORY_KEY_BYTES,
+                               count=HISTORY_KDF_ITERATIONS,
+                               hmac_hash_module=SHA256)
+            self._passphrase = passphrase.encode("utf-8")
+            self._salt = salt
+            self._legacy_key = None
+        except OSError as exc:
+            raise ChatHistoryError("could not access chat-history key metadata") from exc
 
     def _peer_path(self, peer: str) -> Path:
         peer = peer.lower()
@@ -68,28 +107,78 @@ class ChatHistory:
                 self._cache[peer] = []
                 return []
             try:
+                upgrade_encryption = False
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                legacy_plaintext = isinstance(data, list)
+                if isinstance(data, dict) and data.get("version") == 1:
+                    nonce = bytes.fromhex(data["nonce"])
+                    tag = bytes.fromhex(data["tag"])
+                    ciphertext = bytes.fromhex(data["ciphertext"])
+                    cipher = AES.new(self._key, AES.MODE_EAX, nonce=nonce)
+                    cipher.update(self._aad(peer))
+                    try:
+                        plaintext = cipher.decrypt_and_verify(ciphertext, tag)
+                    except ValueError:
+                        plaintext = None
+                    if plaintext is None:
+                        if self._legacy_key is None:
+                            self._legacy_key = PBKDF2(
+                                self._passphrase, self._salt,
+                                dkLen=HISTORY_KEY_BYTES,
+                                count=HISTORY_KDF_ITERATIONS,
+                                hmac_hash_module=SHA1)
+                        cipher = AES.new(self._legacy_key, AES.MODE_EAX, nonce=nonce)
+                        cipher.update(self._aad(peer))
+                        try:
+                            plaintext = cipher.decrypt_and_verify(ciphertext, tag)
+                            upgrade_encryption = True
+                        except ValueError:
+                            pass
+                    if plaintext is None:
+                        raise ChatHistoryError("chat history authentication failed")
+                    data = json.loads(plaintext.decode("utf-8"))
+                elif isinstance(data, list):
+                    # Upgrade existing plaintext histories after loading them.
+                    pass
+                else:
+                    raise ChatHistoryError("unsupported chat-history format")
                 if not isinstance(data, list):
-                    self._cache[peer] = []
-                    return []
+                    raise ChatHistoryError("invalid chat-history contents")
                 msgs = [StoredMessage.from_dict(m) for m in data]
                 self._cache[peer] = msgs
+                if legacy_plaintext or upgrade_encryption:
+                    self.save(peer, msgs)
                 return msgs
-            except (json.JSONDecodeError, OSError, KeyError, ValueError):
-                self._cache[peer] = []
-                return []
+            except ChatHistoryError:
+                raise
+            except (json.JSONDecodeError, OSError, KeyError, ValueError, TypeError) as exc:
+                raise ChatHistoryError("could not decrypt or read chat history") from exc
+
+    def _aad(self, peer: str) -> bytes:
+        return f"secure-communication-suite:chat-history:v1:{self.username}:{peer}".encode("utf-8")
 
     def save(self, peer: str, messages: list[StoredMessage]) -> None:
         """Persist messages for a peer."""
         peer = peer.lower()
         path = self._peer_path(peer)
         with self._lock:
+            payload = json.dumps([m.to_dict() for m in messages],
+                                 separators=(",", ":")).encode("utf-8")
+            cipher = AES.new(self._key, AES.MODE_EAX)
+            cipher.update(self._aad(peer))
+            ciphertext, tag = cipher.encrypt_and_digest(payload)
+            envelope = {
+                "version": 1,
+                "nonce": cipher.nonce.hex(),
+                "tag": tag.hex(),
+                "ciphertext": ciphertext.hex(),
+            }
             # Atomic write
             tmp = path.with_suffix(".tmp")
             try:
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump([m.to_dict() for m in messages], f, separators=(",", ":"))
+                    json.dump(envelope, f, separators=(",", ":"))
                 os.replace(tmp, path)
                 self._cache[peer] = messages
             except OSError:
@@ -173,15 +262,13 @@ class ChatHistory:
         total_msgs = 0
         total_bytes = 0
         peers = 0
-        for path in self.history_dir.glob("*.json"):
+        for peer in self.list_peers():
+            path = self._peer_path(peer)
             peers += 1
             total_bytes += path.stat().st_size
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, list):
-                    total_msgs += len(data)
-            except Exception:
+                total_msgs += len(self.load(peer))
+            except ChatHistoryError:
                 pass
         return {
             "username": self.username,
