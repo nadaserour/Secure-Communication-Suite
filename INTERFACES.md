@@ -27,6 +27,8 @@ rsa_verify(public_pem: bytes, data: bytes, signature: bytes) -> bool   # never r
 ```python
 wrap_key(aes_key: bytes, public_pem: bytes) -> bytes              # RSA-OAEP / SHA-256
 unwrap_key(blob: bytes, private_pem: bytes) -> bytes              # ValueError if it cannot be decrypted
+wrap_session_key(aes_key: bytes, server_nonce: bytes, public_pem: bytes) -> bytes
+unwrap_session_key(blob: bytes, server_nonce: bytes, private_pem: bytes) -> bytes
 ```
 
 ## Member 3 - Hashing + password hashing
@@ -62,22 +64,34 @@ UserAuth(sessions, store_path=None).register(u, p) / .login(u, p) -> token / .lo
 SessionManager().create(u) -> token / .validate(token) -> username | None / .invalidate(token)
 # src/communication/secure_channel.py
 SecureServer(auth, sessions, host, port).start()      SecureClient(host, port, pin_path).connect()
+SecureClient.register(username, account_password)
+SecureClient.login(username, account_password)
+SecureClient.send_message(recipient, text) -> encrypted and signed relay result
+SecureClient.receive_messages() -> locally decrypted and verified messages
+SecureClient.peer_fingerprint(username) / .identity_fingerprint() -> SHA-256 hex
+SecureClient.identity_fingerprint() / .peer_fingerprint(username) -> SHA-256 hex
 ```
 
 ## Message envelope (JSON, binary fields base64)
 `v, sender, counter, ts, wrapped_key, nonce, tag, ciphertext, signature`
 * Encrypted payload = `SHA-256(plaintext) || plaintext` (digest hidden inside the ciphertext).
-* EAX associated data = `{"v","sender","counter","ts"}` (canonical JSON) - tampering with the header breaks the tag.
+* EAX associated data = `{"v","sender","counter","ts"}` plus the session nonce for channel traffic (canonical JSON) - tampering with the header or using another session breaks the tag.
 * Signature (optional) = RSA-PSS over length-prefixed `aad, wrapped_key, nonce, tag, ciphertext`.
 * Hybrid mode: new AES key per message, wrapped for the recipient. Session mode: `wrapped_key` is empty.
 
 ## Secure channel handshake
-1. client -> `{"type":"hello"}`  2. server -> `{"type":"server_hello","public_key":PEM}` (client pins it, TOFU)
-3. client -> `{"type":"key_exchange","wrapped_key":RSA-OAEP(AES session key)}`
+1. client -> `{"type":"hello"}`  2. server -> `{"type":"server_hello","public_key":PEM,"server_nonce":base64}` (client pins the key, TOFU)
+3. client -> `{"type":"key_exchange","wrapped_key":RSA-OAEP(server nonce || AES session key)}`; the server checks the nonce and every encrypted frame authenticates it.
 4. every later frame is a session-mode envelope; client sender=`client`, server sender=`server` (signed);
-   strict per-direction counters; requests: register, login, whoami, echo, send_message,
-   receive_messages, logout. Direct messages are queued in the server's in-memory
-   per-user inbox and relayed over each user's existing encrypted channel.
+   strict per-direction counters; requests: register, login, whoami, echo, get_identity,
+   publish_identity, send_message, receive_messages, ack_messages, logout. Clients encrypt direct
+   message envelopes for recipients and sign them; the server persists opaque
+   envelopes in per-user inboxes until acknowledged. Private user identity keys are stored in
+   the local encrypted key store under the account password, which is sent only over the
+   encrypted client-server channel.
+   Persistent per-peer counters reject direct-message replay across restarts. Peer
+   keys are pinned and trusted automatically on first use (TOFU); later key changes
+   are rejected. A substituted key on first contact cannot be detected by this flow.
 
 ## Files marked STUB 
 `src/cryptography/symmetric.py`, `asymmetric.py`, `hashing.py`,

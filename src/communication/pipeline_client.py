@@ -15,19 +15,10 @@
                                                   decrypted_queue ──► application
 
 `ThreadedSecureClient` subclasses Member 4's `SecureClient` and reuses its
-handshake and key pinning unchanged; only `request()` is replaced. The
-handshake, session key, sender names and per-direction counters are exactly
-Member 4's, so the server cannot tell the difference. `secure_channel.py` is
-not modified.
-
-Pairing note (read this before using it concurrently): replies are matched to
-requests strictly in stream order, which is how the server answers. A single
-thread calling `request()` gets its own reply. Several threads calling
-`request()` concurrently all succeed and nothing is lost or duplicated, but a
-thread may receive another thread's reply, because replies are a FIFO stream
-and the wire format carries no correlation id. Use it for streaming /
-fire-and-forget traffic, or treat the replies as one ordered stream. The
-ordering inside the stream is total and the counters are strictly enforced.
+handshake and key pinning; `request()` sends through the worker pipeline.
+Concurrent calls are serialized for the full send-and-receive exchange. The
+wire format has no request correlation id, so this ensures each caller consumes
+the reply to its own request.
 
 Run it with:  python main.py threaded   (or section 4 of: python main.py demo)
 """
@@ -58,6 +49,7 @@ class ThreadedSecureClient(SecureClient):
         self._failed = threading.Event()
         self._failure: Optional[str] = None
         self._close_lock = threading.Lock()
+        self._request_lock = threading.Lock()
         self._closed = False
 
     # ------------------------------------------------------------------ connect
@@ -75,7 +67,8 @@ class ThreadedSecureClient(SecureClient):
             CLIENT, lambda: self._key,            # session key, fetched per message
             expected_sender=SERVER,
             sender_public_pem=self._server_pub,   # server signs every reply
-            enforce_counter=True)                 # strict per-direction counters
+            enforce_counter=True,                 # strict per-direction counters
+            session_context=self._session_context)
         self._sender = SecureSender(encrypt=encrypt, error_queue=self._errors)
         self._receiver = SecureReceiver(decrypt=decrypt, error_queue=self._errors)
         self._sender.start()
@@ -134,32 +127,38 @@ class ThreadedSecureClient(SecureClient):
 
         Raises `ChannelError` on any failure - a tampered frame, a lost
         connection, a timeout - rather than hanging or leaking a worker's
-        exception. Replies are paired strictly in stream order; see the module
-        docstring before calling this concurrently from several threads.
+        exception. Calls from multiple threads are serialized so each caller
+        receives its corresponding reply.
         """
-        if self._sender is None or self._closing.is_set():
-            raise ChannelError("not connected")
-        if self.token and "token" not in body:
-            body = dict(body, token=self.token)
-        self._sender.send(dumps(body))
-
-        deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                plain = self._receiver.receive(timeout=0.05)
-            except queue.Empty:
-                for err in self._drain_errors():
-                    raise ChannelError(
-                        f"secure channel failure ({err.kind}): {err.message}") from err.original
-                if self._failed.is_set():
-                    raise ChannelError(f"secure channel failure: {self._failure}")
-                if time.monotonic() >= deadline:
-                    raise ChannelError("timed out waiting for the server's reply")
-                continue
-            try:
-                return loads(plain)
-            except ValueError as exc:
-                raise ChannelError("invalid reply from the server") from exc
+        with self._request_lock:
+            if self._sender is None or self._closing.is_set():
+                raise ChannelError("not connected")
+            if self._failed.is_set():
+                raise ChannelError(f"secure channel failure: {self._failure}")
+            if self.token and "token" not in body:
+                body = dict(body, token=self.token)
+            self._sender.send(dumps(body))
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    plain = self._receiver.receive(timeout=0.05)
+                except queue.Empty:
+                    for err in self._drain_errors():
+                        raise ChannelError(
+                            f"secure channel failure ({err.kind}): {err.message}") from err.original
+                    if self._failed.is_set():
+                        raise ChannelError(f"secure channel failure: {self._failure}")
+                    if time.monotonic() >= deadline:
+                        self._fail("timed out waiting for the server's reply")
+                        self.close()
+                        raise ChannelError("timed out waiting for the server's reply")
+                    continue
+                try:
+                    return loads(plain)
+                except ValueError as exc:
+                    self._fail("invalid reply from the server")
+                    self.close()
+                    raise ChannelError("invalid reply from the server") from exc
 
     def _drain_errors(self) -> list:
         found = []

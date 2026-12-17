@@ -1,17 +1,18 @@
 """Hybrid-encryption message format.
 
-Wire format (JSON): version, sender, counter, ts, wrapped_key, nonce, tag,
+Wire format (JSON): version, sender, recipient, counter, ts, wrapped_key, nonce, tag,
 ciphertext, signature  (binary fields are base64).
 
 Protection:
   * Confidentiality  - AES-EAX encrypts  SHA-256(plaintext) || plaintext.
     The digest travels INSIDE the ciphertext, so it leaks nothing about the text.
   * Integrity        - EAX tag, plus the explicit SHA-256 check after decryption.
-  * Header binding   - version/sender/counter/ts are EAX associated data, so
+  * Header binding   - version/sender/recipient/counter/ts are EAX associated data, so
     editing any of them breaks the tag.
   * Key distribution - hybrid mode: a fresh AES key per message, wrapped with the
     recipient's RSA public key. Session mode: a previously agreed session key.
-  * Authenticity     - optional RSA-PSS signature over every field above.
+  * Authenticity     - optional RSA-PSS signature over the authenticated header
+    and all encrypted fields, including the recipient.
   * Replay           - freshness window on `ts` and an optional exact `counter`.
 """
 import time
@@ -23,7 +24,8 @@ from src.key_management import key_exchange, key_generator
 from src.utils.serialization import b64d, b64e, dumps, loads
 
 VERSION = 1
-_FIELDS = ("v", "sender", "counter", "ts", "wrapped_key", "nonce", "tag", "ciphertext", "signature")
+_FIELDS = ("v", "sender", "recipient", "counter", "ts", "wrapped_key", "nonce",
+           "tag", "ciphertext", "signature")
 
 
 class MessageError(Exception):
@@ -37,8 +39,13 @@ class Message(NamedTuple):
     timestamp: int
 
 
-def _aad(sender: str, counter: int, ts: int) -> bytes:
-    return dumps({"v": VERSION, "sender": sender, "counter": counter, "ts": ts})
+def _aad(sender: str, recipient: str, counter: int, ts: int,
+         session_context: bytes = b"") -> bytes:
+    header = {"v": VERSION, "sender": sender, "recipient": recipient,
+              "counter": counter, "ts": ts}
+    if session_context:
+        header["session_context"] = b64e(session_context)
+    return dumps(header)
 
 
 def _signed_bytes(*parts: bytes) -> bytes:
@@ -49,7 +56,9 @@ def _signed_bytes(*parts: bytes) -> bytes:
 def build_message(plaintext: bytes, *, sender: str, counter: int = 0,
                   session_key: Optional[bytes] = None,
                   recipient_public_pem: Optional[bytes] = None,
+                  recipient: str = "",
                   sender_private_pem: Optional[bytes] = None,
+                  session_context: bytes = b"",
                   now: Optional[float] = None) -> bytes:
     """Encrypt `plaintext`. Give either `session_key` or `recipient_public_pem`."""
     if (session_key is None) == (recipient_public_pem is None):
@@ -64,7 +73,11 @@ def build_message(plaintext: bytes, *, sender: str, counter: int = 0,
         wrapped = key_exchange.wrap_key(aes_key, recipient_public_pem)
 
     ts = int(now if now is not None else time.time())
-    aad = _aad(sender, counter, ts)
+    if not isinstance(session_context, bytes):
+        raise TypeError("session_context must be bytes")
+    if not isinstance(recipient, str):
+        raise TypeError("recipient must be a string")
+    aad = _aad(sender, recipient, counter, ts, session_context)
     digest = hashing.sha256_digest(bytes(plaintext))
     nonce, ciphertext, tag = symmetric.encrypt(aes_key, digest + bytes(plaintext), aad)
     signature = b""
@@ -73,19 +86,22 @@ def build_message(plaintext: bytes, *, sender: str, counter: int = 0,
             sender_private_pem, _signed_bytes(aad, wrapped, nonce, tag, ciphertext))
 
     return dumps({
-        "v": VERSION, "sender": sender, "counter": counter, "ts": ts,
+        "v": VERSION, "sender": sender, "recipient": recipient,
+        "counter": counter, "ts": ts,
         "wrapped_key": b64e(wrapped), "nonce": b64e(nonce), "tag": b64e(tag),
         "ciphertext": b64e(ciphertext), "signature": b64e(signature),
     })
 
 
 def open_message(data: bytes, *, expected_sender: Optional[str] = None,
+                 expected_recipient: Optional[str] = None,
                  session_key: Optional[bytes] = None,
                  recipient_private_pem: Optional[bytes] = None,
                  sender_public_pem: Optional[bytes] = None,
                  expected_counter: Optional[int] = None,
+                 session_context: bytes = b"",
                  now: Optional[float] = None,
-                 max_skew: float = settings.MAX_CLOCK_SKEW_S) -> Message:
+                 max_skew: Optional[float] = settings.MAX_CLOCK_SKEW_S) -> Message:
     """Verify and decrypt. Raises MessageError on any failure.
 
     If `sender_public_pem` is given, a valid signature is REQUIRED (no downgrade).
@@ -98,8 +114,10 @@ def open_message(data: bytes, *, expected_sender: Optional[str] = None,
         env = loads(data)
         if env.get("v") != VERSION or any(f not in env for f in _FIELDS):
             raise ValueError("bad envelope")
-        sender, counter, ts = env["sender"], env["counter"], env["ts"]
-        if not isinstance(sender, str) or type(counter) is not int or type(ts) is not int:
+        sender, recipient = env["sender"], env["recipient"]
+        counter, ts = env["counter"], env["ts"]
+        if (not isinstance(sender, str) or not isinstance(recipient, str) or
+                type(counter) is not int or type(ts) is not int):
             raise ValueError("bad header")
         wrapped, nonce = b64d(env["wrapped_key"]), b64d(env["nonce"])
         tag, ciphertext, signature = b64d(env["tag"]), b64d(env["ciphertext"]), b64d(env["signature"])
@@ -109,12 +127,16 @@ def open_message(data: bytes, *, expected_sender: Optional[str] = None,
     if expected_sender is not None and sender != expected_sender:
         raise MessageError("invalid message")
     current = now if now is not None else time.time()
-    if abs(current - ts) > max_skew:
+    if max_skew is not None and abs(current - ts) > max_skew:
         raise MessageError("message expired or from the future")
+    if expected_recipient is not None and recipient != expected_recipient:
+        raise MessageError("invalid message")
     if expected_counter is not None and counter != expected_counter:
         raise MessageError("unexpected message counter (replay or loss)")
 
-    aad = _aad(sender, counter, ts)
+    if not isinstance(session_context, bytes):
+        raise MessageError("invalid message")
+    aad = _aad(sender, recipient, counter, ts, session_context)
     if sender_public_pem is not None:
         if not signature or not asymmetric.rsa_verify(
                 sender_public_pem, _signed_bytes(aad, wrapped, nonce, tag, ciphertext), signature):

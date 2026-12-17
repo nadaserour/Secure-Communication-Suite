@@ -15,6 +15,7 @@ import threading
 import time
 
 from config import settings
+from src.authentication.identity_directory import IdentityDirectory
 from src.authentication.session_manager import SessionManager
 from src.authentication.user_auth import UserAuth
 from src.communication.message_handler import MessageError, build_message, open_message
@@ -47,7 +48,9 @@ def run_server(args):
     sessions = SessionManager()
     auth = UserAuth(sessions, store_path=settings.USER_DB_FILE)
     if args.ephemeral:
-        server = SecureServer(auth, sessions, host=args.host, port=args.port)
+        server = SecureServer(auth, sessions, host=args.host, port=args.port,
+                              identity_directory=IdentityDirectory(settings.IDENTITY_DB_FILE),
+                              mailbox_path=settings.MAILBOX_FILE)
         print("Ephemeral server key: generated fresh, NOT persisted (clients will")
         print("report 'key changed' after a restart unless they delete the pin).")
     else:
@@ -61,7 +64,9 @@ def run_server(args):
             return
         private_pem, public_pem, created = keypair
         server = SecureServer(auth, sessions, host=args.host, port=args.port,
-                              private_pem=private_pem, public_pem=public_pem)
+                              private_pem=private_pem, public_pem=public_pem,
+                              identity_directory=IdentityDirectory(settings.IDENTITY_DB_FILE),
+                              mailbox_path=settings.MAILBOX_FILE)
         if created:
             print(f"Server RSA key created and stored encrypted ({settings.KEY_STORE_DIR}).")
         else:
@@ -89,12 +94,30 @@ def run_client(args, client_class=SecureClient):
                 if choice == "l" and resp.get("ok"):
                     break
         print("Logged in. Type text to echo securely, /whoami, or /quit.")
+        print("Direct chat: /send <username> <message>, /inbox, /identity, /peer <username>.")
+        print("Peer identity keys are automatically trusted on first use; later key changes are rejected.")
         while True:
             line = input("> ")
             if line == "/quit":
                 print(client.logout())
                 return
-            print(client.whoami() if line == "/whoami" else client.echo(line))
+            if line == "/whoami":
+                print(client.whoami())
+            elif line == "/identity":
+                print("Your messaging identity fingerprint:", client.identity_fingerprint())
+            elif line.startswith("/peer "):
+                print("Peer messaging identity fingerprint:",
+                      client.peer_fingerprint(line.split(maxsplit=1)[1]))
+            elif line == "/inbox":
+                print(client.receive_messages())
+            elif line.startswith("/send "):
+                parts = line.split(maxsplit=2)
+                if len(parts) != 3:
+                    print("Usage: /send <username> <message>")
+                else:
+                    print(client.send_message(parts[1], parts[2]))
+            else:
+                print(client.echo(line))
     except (ChannelError, ConnectionError, OSError) as exc:
         print("Error:", exc)
     finally:
@@ -123,12 +146,13 @@ def run_demo(_args=None):
     print("=== 1. Hybrid encryption: AES-256-EAX + RSA key wrapping + SHA-256 + RSA signature ===")
     a_priv, a_pub = asymmetric.generate_rsa_keypair()
     b_priv, b_pub = asymmetric.generate_rsa_keypair()
-    wire = build_message(b"Meet at 10:00", sender="alice", recipient_public_pem=b_pub,
+    wire = build_message(b"Meet at 10:00", sender="alice", recipient="bob",
+                         recipient_public_pem=b_pub,
                          sender_private_pem=a_priv)
     print("On the wire:", wire[:110].decode(), "...")
     print("Plaintext visible on the wire?", b"Meet at 10:00" in wire)
     m = open_message(wire, recipient_private_pem=b_priv, sender_public_pem=a_pub,
-                     expected_sender="alice")
+                     expected_sender="alice", expected_recipient="bob")
     print("Bob decrypts + verifies:", m.plaintext.decode())
 
     print("\n=== 2. Attacks are rejected ===")

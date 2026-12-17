@@ -1,8 +1,8 @@
 """Messaging-style GUI for the Secure Communication Suite.
 
 Run with ``python gui.py`` or ``python main.py gui`` from the project root.
-It only uses APIs the previous GUI already used (SecureClient / SecureServer /
-KeyStorage) and does not change the channel protocol.
+It uses the project's SecureClient / SecureServer / KeyStorage APIs. Its
+security check scans raw frames and decoded Base64 fields for plaintext leaks.
 
 Screens
   * Sign in      - split-screen welcome page, auto-connects to the server.
@@ -36,6 +36,33 @@ from src.communication.secure_channel import ChannelError, SecureClient, SecureS
 APP_NAME = "Secure Communication Suite"
 POLL_MS = 1200
 _SCALE = 1.0
+
+
+def _wire_contains_secret(data: bytes, secret: bytes) -> bool:
+    """Search raw wire bytes and decoded JSON/Base64 fields for a marker."""
+    if not secret:
+        return False
+    if secret in data:
+        return True
+
+    def visit(value):
+        if isinstance(value, dict):
+            return any(visit(item) for item in value.values())
+        if isinstance(value, list):
+            return any(visit(item) for item in value)
+        if isinstance(value, str):
+            if secret in value.encode("utf-8"):
+                return True
+            try:
+                return secret in base64.b64decode(value, validate=True)
+            except (ValueError, base64.binascii.Error):
+                return False
+        return False
+
+    try:
+        return visit(json.loads(data))
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return False
 
 
 def px(n: float) -> int:
@@ -396,7 +423,7 @@ class WireTap:
         if client is None or sock is not getattr(client, "_sock", None):
             return
         data = bytes(data)
-        hits = any(s and s in data for s in list(self.secrets))
+        hits = any(_wire_contains_secret(data, s) for s in list(self.secrets))
         with self.lock:
             self.count += 1
             self.frames.append(WireFrame(self.count, time.time(), direction, data, hits, self.poll_mode))
@@ -898,6 +925,7 @@ class ChatScreen(tk.Frame):
         self.empty.pack_forget()
         self.convo.pack(fill="both", expand=True)
         self.peer_name.configure(text=chat.peer)
+        self.peer_sub.configure(text="End-to-end encrypted · peer key trusted on first use", fg=C.ok)
         self.peer_avatar.name = chat.peer
         self.peer_avatar._draw()
         self.view.set_messages(chat.msgs)
@@ -946,8 +974,15 @@ def run_self_test():
     check("Message decrypts correctly", "Encrypt then decrypt returns exactly what was sent.",
           lambda: (mh.open_message(wire, session_key=key, expected_sender="client",
                                    expected_counter=0).plaintext == marker, "Round trip matched."))
-    check("Plaintext is not visible on the wire", "An eavesdropper sees only ciphertext.",
-          lambda: (marker not in wire, f"Looked for the text in {len(wire)} wire bytes: not found."))
+    def plaintext_absent_check():
+        hidden = not _wire_contains_secret(wire, marker)
+        base64_control = json.dumps({"ciphertext": base64.b64encode(marker).decode()}).encode()
+        detector_catches_control = _wire_contains_secret(base64_control, marker)
+        return (hidden and detector_catches_control,
+                f"Encrypted frame hides marker; Base64-only control detected: {detector_catches_control}.")
+
+    check("Plaintext is not visible on the wire", "Checks raw bytes and decoded Base64 fields.",
+          plaintext_absent_check)
     check("Tampering with the ciphertext is detected", "Flipping one bit must break the AES-EAX tag.",
           lambda: rejected(lambda: mh.open_message(
               mutate(wire, "ciphertext", lambda r: r.__setitem__(0, r[0] ^ 1)), session_key=key)))
@@ -1071,12 +1106,12 @@ class SecurityCenter(tk.Toplevel):
 
         card = self._card(page, "How each message is protected")
         steps = (
-            ("Key exchange", "Your client creates a fresh AES-256 session key and wraps it with the server's RSA public key (RSA-OAEP). Only the server can unwrap it."),
-            ("Encryption", "Every request, including your password and messages, is sealed with AES-256-EAX before it leaves this computer."),
-            ("Integrity", "A SHA-256 digest of the text travels inside the ciphertext, and the AES-EAX tag detects any change."),
-            ("Authenticity", "Server replies are signed with RSA-PSS, so your client can tell they really came from the server."),
-            ("Replay protection", "Each direction uses a counter and a timestamp, so recorded messages cannot be sent again."),
-            ("Passwords at rest", "The server stores only salted password hashes, never the passwords themselves."),
+            ("Client/server channel", "Requests and replies use AES-256-EAX. The session key is wrapped with the server's RSA public key."),
+            ("Direct-message encryption", "Each direct message gets a fresh AES key, wrapped for the recipient with RSA-OAEP. The server relays the ciphertext."),
+            ("Integrity and sender", "AES-EAX detects changes; the sender's RSA-PSS signature lets the recipient verify who signed the message."),
+            ("Replay protection", "The channel binds frames to a fresh server nonce. Direct-message counters are stored locally and duplicates are rejected."),
+            ("Identity check", "The client automatically trusts and pins a peer's first identity key. Later key changes are rejected."),
+            ("Passwords at rest", "The server stores salted password hashes, never the account passwords themselves."),
         )
         for i, (head, body) in enumerate(steps, 1):
             r = tk.Frame(card, bg=C.white)
@@ -1093,10 +1128,11 @@ class SecurityCenter(tk.Toplevel):
 
         card = self._card(page, "What this does not do")
         tk.Label(card, font=f.base, bg=C.white, fg=C.ink, wraplength=px(760), justify="left",
-                 text="Messages are encrypted between each user and the server, which relays them. "
-                      "That protects you from anyone watching the network, but the server itself "
-                      "handles the plain text. This is encryption in transit, not end-to-end "
-                      "encryption between users.").pack(anchor="w")
+                 text="The server can see sender and recipient, timing, and ciphertext size, and it "
+                      "can delay or delete queued messages. The current RSA key-wrapping design "
+                      "cannot detect a key substitution on first contact. The current RSA key-wrapping "
+                      "design also does not provide forward secrecy: later theft "
+                      "of a recipient's private key could expose recorded messages.").pack(anchor="w")
 
     def _copy(self, text):
         self.clipboard_clear()
@@ -1174,7 +1210,20 @@ class SecurityCenter(tk.Toplevel):
         return "Unrecognised data", obj
 
     def _leak(self, fr):
-        return fr.hits_secret or any(p in fr.data for p in list(self.app.known_plain))
+        # The handshake deliberately contains the public type labels "hello"
+        # and "server_hello". A chat message such as "hello" must not turn
+        # those protocol words into a plaintext-leak alert. Password matches
+        # recorded at capture time still count on every frame.
+        if fr.hits_secret:
+            return True
+        try:
+            frame_type = json.loads(fr.data).get("type")
+        except (ValueError, TypeError, UnicodeDecodeError, AttributeError):
+            frame_type = None
+        if frame_type in {"hello", "server_hello", "key_exchange"}:
+            return False
+        return any(_wire_contains_secret(fr.data, marker)
+                   for marker in list(self.app.known_plain))
 
     def _tick(self):
         if not self._alive:
@@ -1587,7 +1636,8 @@ class SuiteGUI:
         def start():
             sessions = SessionManager()
             auth = UserAuth(sessions)
-            return SecureServer(auth, sessions, host="127.0.0.1", port=0).start(), sessions, auth
+            return SecureServer(auth, sessions, host="127.0.0.1", port=0,
+                                mailbox_path=settings.MAILBOX_FILE).start(), sessions, auth
 
         def ok(res):
             self.server, self.server_sessions, self.server_auth = res
@@ -1819,7 +1869,7 @@ class SuiteGUI:
         def err(exc):
             msg.status, msg.error = "failed", self._friendly(exc)
             self._msg_changed(peer)
-            if isinstance(exc, (ChannelError, OSError)):
+            if isinstance(exc, (ChannelError, OSError)) and "not verified" not in str(exc).lower():
                 self.connection_lost(self._friendly(exc))
         self.submit(lambda: client.send_message(peer, msg.text), ok, err)
 
