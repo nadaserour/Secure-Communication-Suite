@@ -138,15 +138,8 @@ INTERFACES.md                   function signatures shared between modules
 
 ## Known limits
 
-- The secure channel is a project-specific protocol over TCP, not TLS.
-- The first connection trusts the server key on first use. The fingerprint is shown for manual checking. A later key change is refused.
-- `python main.py server --ephemeral` generates a fresh server key per start; pinned clients then report "key changed" until their pin file (`data/known_server.pem`) is deleted. A wrong key-store passphrase makes the server refuse to start rather than silently create a new identity.
-- The session key is wrapped with the server's long-term RSA key, so the channel has no forward secrecy. Direct messages use long-lived RSA identity keys and one-message AES keys, with no ratcheting.
-- Client requests are authenticated by the session key and are not individually signed; server replies are signed. Direct messages are signed by the sender and verified by the recipient.
-- Peer keys are trusted on first use, so a key substituted at first contact is not detected.
-- A user's account password unlocks their local messaging private keys. A malicious server that captures a login password and later obtains that user's key-store files could unlock those keys.
-- Users are stored in `data/users.json` (hashes only), with no external database. Routing, timing, and size metadata of queued messages are visible to the server.
-- The key-store metadata index leaves lifecycle fields such as status and expiry unauthenticated, so local file tampering can alter them.
-- The key store is tested against a local filesystem. Atomic replacement via `os.replace` is POSIX behaviour, and the `0600` file modes have no meaning on Windows.
-- The threaded client serializes request/reply exchanges because the protocol has no request IDs.
-- Throughput figures are single-machine, use an in-process load rather than real socket I/O, and should be reproduced before being compared across machines.
+- The secure channel is a custom protocol over TCP, not TLS.
+- Server and peer keys are trusted on first use, and there is no forward secrecy.
+- A malicious server that captures a login password and later obtains a user's key-store files could unlock that user's private keys.
+- Accounts and queued messages are stored in local JSON files, and key-store lifecycle metadata is not tamper-protected.
+- Benchmark figures are single-machine and in-process only.
